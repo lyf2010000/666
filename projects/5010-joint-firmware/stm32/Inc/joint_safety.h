@@ -6,20 +6,32 @@
  * polarity and gain; phase C is reconstructed as -(A+B). The caller must
  * disable PWM/ENABLE whenever state is not READY. This module alone does not
  * switch hardware off. */
-typedef enum { JOINT_SAFE_DISABLED, JOINT_SAFE_READY, JOINT_SAFE_FAULT } joint_safe_state_t;
-typedef enum { JOINT_FAULT_NONE, JOINT_FAULT_CONFIG, JOINT_FAULT_CURRENT,
-               JOINT_FAULT_ADC, JOINT_FAULT_TIMEOUT, JOINT_FAULT_DRIVER } joint_fault_t;
-typedef struct {
-  joint_safe_state_t state;
-  joint_fault_t fault;
-  uint16_t offset_a, offset_b, max_delta_counts;
-  uint32_t last_sample_ms, sample_timeout_ms;
+typedef enum
+{
+    JOINT_SAFE_DISABLED,
+    JOINT_SAFE_READY,
+    JOINT_SAFE_FAULT
+} joint_safe_state_t;
+typedef enum
+{
+    JOINT_FAULT_NONE,
+    JOINT_FAULT_CONFIG,
+    JOINT_FAULT_CURRENT,
+    JOINT_FAULT_ADC,
+    JOINT_FAULT_TIMEOUT,
+    JOINT_FAULT_DRIVER
+} joint_fault_t;
+typedef struct
+{
+    joint_safe_state_t state;
+    joint_fault_t fault;
+    uint16_t offset_a, offset_b, max_delta_counts;
+    uint32_t last_sample_ms, sample_timeout_ms;
 } joint_safety_t;
 
 void joint_safety_init(joint_safety_t *s);
 int joint_safety_arm(joint_safety_t *s, uint16_t offset_a, uint16_t offset_b,
-                     uint16_t max_delta_counts, uint32_t sample_timeout_ms,
-                     uint32_t now_ms);
+                     uint16_t max_delta_counts, uint32_t sample_timeout_ms, uint32_t now_ms);
 void joint_safety_sample(joint_safety_t *s, uint16_t a, uint16_t b, uint32_t now_ms);
 void joint_safety_check_timeout(joint_safety_t *s, uint32_t now_ms);
 void joint_safety_driver_fault(joint_safety_t *s);
