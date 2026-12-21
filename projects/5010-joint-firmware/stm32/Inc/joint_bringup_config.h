@@ -6,9 +6,9 @@
  * Software checks cannot certify the damaged power stage. */
 #define JOINT_POWER_STAGE_VALIDATED 1
 #define JOINT_ALLOW_OPEN_LOOP_TEST JOINT_POWER_STAGE_VALIDATED
-/* About 2.0 A peak at nominal 3.3 V / 1 milliohm / gain 50; provisional,
+/* About 4.0 A peak at nominal 3.3 V / 1 milliohm / gain 50; provisional,
  * NOT a calibrated current threshold or hardware short-circuit protection. */
-#define JOINT_TRIAL_CURRENT_COUNTS 124u
+#define JOINT_TRIAL_CURRENT_COUNTS 248u
 
 /* Bench-test parameters for the two 5010 joint motors. Motor 2 may need the
  * opposite electrical direction after the mechanical mounting is verified. */

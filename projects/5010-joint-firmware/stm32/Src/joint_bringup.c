@@ -221,7 +221,7 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
         SguanQ ia = (SguanQ)((int32_t)a - (int32_t)safety_test[idx].offset_a) * FOC_CURRENT_A_PER_COUNT;
         SguanQ ib = (SguanQ)((int32_t)b - (int32_t)safety_test[idx].offset_b) * FOC_CURRENT_A_PER_COUNT;
         SguanQ i_alpha, i_beta, i_d, i_q, sn, cs, err_d, err_q, ud, uq, u_alpha, u_beta, du, dv, dw;
-        const float max_m = 0.045f; /* safe for both 12V bench and 6S (~25V) */
+        const float max_m = 0.16f; /* up to ~1200 RPM on 6S (~25V) */
         math_clarke0(&i_alpha, &i_beta, ia, ib);
         math_sin_cos(d_theta_e[idx], &sn, &cs);
         math_park(&i_d, &i_q, i_alpha, i_beta, sn, cs);
@@ -1057,6 +1057,7 @@ static void dual_live_once(void)
     uint16_t reg0, reg1, mode, enc = 0, prev_e[2] = {0, 0};
     int32_t unwrapped[2] = {0, 0}, vel_prev[2] = {0, 0};
     float vel_int[2] = {0.0f, 0.0f};
+    float vel_cmd_rpm[2] = {0.0f, 0.0f};
     uint8_t est = 0, i;
     uint32_t start, last_vel_tick, last_tx = 0, primask;
     const float two_pi = 6.2831853f;
@@ -1236,14 +1237,18 @@ static void dual_live_once(void)
                 d_vel_rpm[i] += 0.20f * (raw_rpm - d_vel_rpm[i]);
                 if (dual_algo == 0u && dual_submode[i] == 2u)
                 {
-                    float trpm = math_limit(dual_target[i], 200.0f, -200.0f);
-                    float verr = trpm - d_vel_rpm[i];
-                    vel_int[i] = math_limit(vel_int[i] + FOC_VEL_KI_A_PER_RPM_STEP * verr, 0.45f, -0.45f);
-                    d_iq_ref[i] = math_limit(FOC_VEL_KP_A_PER_RPM * verr + vel_int[i], 0.45f, -0.45f);
+                    float trpm = math_limit(dual_target[i], 1200.0f, -1200.0f);
+                    float step_r = math_limit(trpm - vel_cmd_rpm[i], 8.0f, -8.0f); /* 800 RPM/s ramp */
+                    float verr;
+                    vel_cmd_rpm[i] += step_r;
+                    verr = vel_cmd_rpm[i] - d_vel_rpm[i];
+                    vel_int[i] = math_limit(vel_int[i] + FOC_VEL_KI_A_PER_RPM_STEP * verr, 0.80f, -0.80f);
+                    d_iq_ref[i] = math_limit(FOC_VEL_KP_A_PER_RPM * verr + vel_int[i], 0.80f, -0.80f);
                 }
                 else
                 {
                     vel_int[i] = 0.0f;
+                    vel_cmd_rpm[i] = d_vel_rpm[i];
                 }
             }
         }
@@ -1312,7 +1317,7 @@ static void dual_live_once(void)
             for (i = 0; i < 2u; ++i)
             {
                 if (dual_submode[i] == 0u)
-                    d_iq_ref[i] = math_limit(dual_target[i], 0.45f, -0.45f);
+                    d_iq_ref[i] = math_limit(dual_target[i], 0.80f, -0.80f);
                 else if (dual_submode[i] == 1u)
                     d_iq_ref[i] = math_limit(0.018f * (dual_target[i] - deg[i]) - 0.0012f * rpm[i], 0.45f, -0.45f);
             }
