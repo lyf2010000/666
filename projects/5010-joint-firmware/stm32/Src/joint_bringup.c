@@ -51,7 +51,10 @@ static int16_t cal_align_da, cal_align_db;
 #define FOC_VEL_KP_A_PER_RPM 0.004f
 #define FOC_VEL_KI_A_PER_RPM_STEP 0.0004f
 #define FOC_IQ_VEL_LIMIT_A 0.50f
-static volatile uint8_t foc_active, foc_mode, foc_result, foc_pos_mode; /* 0=CUR, 1=POS, 2=VEL */
+static volatile uint8_t foc_active, foc_mode, foc_result, foc_pos_mode; /* 0=CUR, 1=POS, 2=VEL, 3=LIVE */
+static volatile uint8_t live_submode; /* 0=T(Iq), 1=P(deg), 2=V(rpm) */
+static volatile float live_target;
+static volatile uint32_t live_last_cmd_ms;
 static volatile float foc_theta_e, foc_iq_ref, foc_id_ref;
 static volatile float foc_int_d, foc_int_q;
 static volatile float foc_id_filt, foc_iq_filt, foc_vd_out, foc_vq_out;
@@ -885,7 +888,8 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
     foc_pos_target = 0;
     foc_active = 1;
     start = last_vel_tick = HAL_GetTick();
-    while ((elapsed = (HAL_GetTick() - start)) < FOC_DURATION_MS)
+    if (pos_mode == 3u) live_last_cmd_ms = start;
+    while ((elapsed = (HAL_GetTick() - start)) < (pos_mode == 3u ? 30000u : FOC_DURATION_MS))
     {
         uint32_t tick = HAL_GetTick();
         joint_safety_check_timeout(&safety_test[idx], tick);
@@ -893,6 +897,8 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
             HAL_GPIO_ReadPin(flt_port, flt_pin) == GPIO_PIN_RESET)
         { foc_result = 3; goto foc_finish; }
         if (spin_stop) { foc_result = 4; goto foc_finish; }
+        if (pos_mode == 3u && (tick - live_last_cmd_ms) > 15000u)
+        { foc_result = 5; goto foc_finish; }
         if (read_encoder(espi, ecs_port, ecs_pin, &enc, &est) == HAL_OK)
         {
             int32_t step = (int32_t)enc - (int32_t)prev_enc;
@@ -916,9 +922,11 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
             vel_prev_unwrapped = unwrapped;
             last_vel_tick = tick;
             foc_vel_rpm += 0.35f * (raw_rpm - foc_vel_rpm);
-            if (pos_mode == 2u)
+            if (pos_mode == 2u || (pos_mode == 3u && live_submode == 2u))
             {
-                float target_rpm = (elapsed < 1000u) ? 60.0f : (elapsed < 2500u ? 120.0f : -60.0f);
+                float target_rpm = (pos_mode == 2u)
+                    ? ((elapsed < 1000u) ? 60.0f : (elapsed < 2500u ? 120.0f : -60.0f))
+                    : math_limit(live_target, 250.0f, -250.0f);
                 float verr = (edir * target_rpm) - foc_vel_rpm;
                 vel_int = math_limit(vel_int + FOC_VEL_KI_A_PER_RPM_STEP * verr,
                                      FOC_IQ_VEL_LIMIT_A, -FOC_IQ_VEL_LIMIT_A);
@@ -933,6 +941,33 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
             foc_pos_err = foc_pos_target - unwrapped;
             foc_iq_ref = math_limit(edir * FOC_POS_KP_A_PER_COUNT * (float)foc_pos_err,
                                     FOC_IQ_POS_LIMIT_A, -FOC_IQ_POS_LIMIT_A);
+        }
+        else if (pos_mode == 3u)
+        {
+            if (live_submode == 0u)
+                foc_iq_ref = math_limit(live_target, FOC_IQ_VEL_LIMIT_A, -FOC_IQ_VEL_LIMIT_A);
+            else if (live_submode == 1u)
+            {
+                foc_pos_target = (int32_t)(edir * (live_target * 16384.0f / 360.0f));
+                foc_pos_err = foc_pos_target - unwrapped;
+                foc_iq_ref = math_limit(edir * FOC_POS_KP_A_PER_COUNT * (float)foc_pos_err,
+                                        FOC_IQ_POS_LIMIT_A, -FOC_IQ_POS_LIMIT_A);
+            }
+            if ((tick % 200u) == 0u)
+            {
+                static uint32_t last_tx;
+                if (tick != last_tx)
+                {
+                    int ln;
+                    last_tx = tick;
+                    ln = snprintf(report_line, sizeof(report_line),
+                                  "LIVE=M%u SM=%u TGT=%.1f RPM=%.1f E=%u ID=%.2f IQ=%.2f\r\n",
+                                  (unsigned)(idx + 1u), live_submode, live_target,
+                                  foc_vel_rpm, foc_end_e, foc_id_filt, foc_iq_filt);
+                    if (ln > 0 && ln < (int)sizeof(report_line))
+                        (void)CDC_Transmit_FS((uint8_t *)report_line, (uint16_t)ln);
+                }
+            }
         }
         else if (pos_mode == 0u)
         {
@@ -981,6 +1016,23 @@ void JointBringup_Init(void)
     HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 }
 
+static float parse_signed_float(const uint8_t *s, uint32_t len)
+{
+    uint32_t i = 0;
+    float sign = 1.0f, val = 0.0f, frac = 0.1f;
+    uint8_t seen_dot = 0;
+    if (i < len && s[i] == '-') { sign = -1.0f; ++i; }
+    else if (i < len && s[i] == '+') { ++i; }
+    for (; i < len; ++i)
+    {
+        if (s[i] == '.') { seen_dot = 1; continue; }
+        if (s[i] < '0' || s[i] > '9') break;
+        if (!seen_dot) val = val * 10.0f + (float)(s[i] - '0');
+        else { val += (float)(s[i] - '0') * frac; frac *= 0.1f; }
+    }
+    return sign * val;
+}
+
 void JointBringup_OnUsbPacket(const uint8_t *data, uint32_t length)
 {
     if (length >= 4u && data[0] == 'S' && data[1] == 'T' && data[2] == 'O' && data[3] == 'P')
@@ -989,8 +1041,25 @@ void JointBringup_OnUsbPacket(const uint8_t *data, uint32_t length)
         stop_outputs();
         request = 3u;
     }
+    else if (foc_active && foc_pos_mode == 3u && length >= 3u && data[1] == '=' &&
+             (data[0] == 'T' || data[0] == 'P' || data[0] == 'V'))
+    {
+        live_submode = (uint8_t)(data[0] == 'T' ? 0u : (data[0] == 'P' ? 1u : 2u));
+        live_target = parse_signed_float(data + 2u, length - 2u);
+        live_last_cmd_ms = HAL_GetTick();
+    }
     else if (spin_active || request == 3u)
         return;
+    else if (length >= 5u && data[0] == 'L' && data[1] == 'I' && data[2] == 'V' &&
+             data[3] == 'E' && (data[4] == '1' || data[4] == '2'))
+    {
+        spin_stop = 0;
+        foc_mode = 1;
+        cal_mode = 0;
+        live_submode = 1u;
+        live_target = 0.0f;
+        request = (uint8_t)(data[4] == '1' ? 18u : 17u);
+    }
     else if (length >= 3u && data[0] == 'G' && data[1] == 'O' && (data[2] == '1' || data[2] == '2'))
     {
         spin_stop = 0;
@@ -1130,6 +1199,11 @@ void JointBringup_Poll(void)
     {
         request = 0;
         foc_once((uint8_t)(next == 15u ? 2u : 1u), 2u);
+    }
+    if (next == 17u || next == 18u)
+    {
+        request = 0;
+        foc_once((uint8_t)(next == 17u ? 2u : 1u), 3u);
     }
     if (next == 3u) { stop_outputs(); request = 0; }
     if ((HAL_GetTick() - last_report) < JOINT_DIAGNOSTIC_PERIOD_MS)
