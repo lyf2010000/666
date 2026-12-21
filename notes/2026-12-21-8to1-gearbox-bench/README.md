@@ -96,3 +96,19 @@ No claim of precise instantaneous speed regulation, long-run reliability,
 load/thermal capability, output-shaft accuracy or full protection validation.
 No output-shaft sensor is installed; output RPM is motor RPM / 8.
 Motors left disabled at session end. Legs/linkages remain uninstalled.
+
+## Bounded position-integral candidate (not adopted)
+
+Candidate added a nominal +/-0.12 A integral trim near target, gated by
+motor speed <=10 RPM and motor position error <=12 degrees. Host limit,
+deadband, time scaling and gating tests passed; build and readback passed.
+No current-loop gains or hardware current limit were raised.
+
+Test: output targets 0,+2,0,-2,0 degrees, each 5 seconds. Late inferred output
+positions: (0.0,0.0), (1.6,1.8), (1.1,0.5), (-1.9,-1.5), (-1.1,-1.0).
+Last two returns to zero retained significant static error; nominal Iq rose
+to about +/-0.28 A. STOP ERR=0 FLT=0,0. No precision acceptance claimed.
+Candidate reverted to output-interface firmware 860ee78; no integral trim
+is retained in active source. This is not proof of a single root cause;
+friction, actual current gain, electrical calibration and geometry remain
+possible contributors. No legs/linkages attached. Raw serial log included.
