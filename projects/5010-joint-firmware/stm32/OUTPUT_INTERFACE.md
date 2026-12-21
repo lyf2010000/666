@@ -71,3 +71,33 @@ zero and sends STOP in finally. No legs/linkages; require secured hardware.
 It uses uncalibrated sampled Iq as an additional 0.60-A nominal host guard,
 which is not independent phase-current protection. Compile/help checked;
 serial control sequence separately verified in the watchdog bench test.
+
+## Session zero and travel cutoff
+
+New JZ1 / JZ2 requests capture the present motor-derived position as the
+selected output coordinate zero. Accepted only while DUAL is active in FREE
+position mode, filtered motor speed strictly between -2 and +2 RPM. It also
+sets that axis target to the captured pose; it does not change electrical
+zero, current gains or motor calibration. JERR increments on rejection.
+JARM bit 0 indicates M1 armed, bit 1 M2; 3 means both.
+
+Once armed, relative motor-derived output displacement outside +/-10 degrees
+causes immediate dual-output disable and ERR=15. It bypasses the speed ramp.
+The cutoff applies to all DUAL algorithms and legacy DUAL commands on armed
+axes, but NOT standalone FOC/calibration/open-loop commands. It is sampled
+software protection, not a guaranteed physical travel bound: coast, gearbox
+backlash and compliance are not measured. No hardware endstop or certified
+shutdown latency. Heartbeat alone does not restart after expiry/cutoff.
+
+Every new DUAL session resets both origins and JARM=0. JZ must be repeated.
+Startup alignment occurs BEFORE JZ and is NOT limited by these coordinates.
+No reference is saved in Flash. Do not attach legs/linkages based on this.
+JP commands use captured origin when set, defaulting to alignment origin
+otherwise. JV itself does not arm travel limits. The earlier joint_run.py
+helper does not send JZ and remains a free-rotation speed bench tool.
+
+Bench: JZ1/JZ2 yielded JARM=3; small +/-2-degree targets responded, retaining
+known position error. M1 +3 output RPM and M2 -3 output RPM (separate runs,
+100-ms heartbeat) each triggered expected ERR=15. Subsequent heartbeat did
+not restart. No phase-current fault reported, both outputs left disabled.
+Raw logs document the final encoder readings; no external output encoder.

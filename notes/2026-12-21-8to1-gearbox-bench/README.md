@@ -134,3 +134,7 @@ Desktop, board and portable ZIP updated, motors left disabled.
 ## JV heartbeat timeout
 
 See OUTPUT_INTERFACE.md. 100-ms heartbeat sustained a +3 output-RPM run; withholding it caused ERR=14 received after 0.526 seconds from last host send. Heartbeat alone did not restart. STOP sent at end. Software timeout observation, not measured hardware latency. Board, desktop and ZIP updated.
+
+## Session origin and travel cutoff bench
+
+New JZ1/JZ2 captures a low-speed FREE-position pose and arms motor-derived +/-10-output-degree cutoff. JARM=3 verified. Small position commands responded with known static error. Separate M1 positive and M2 negative speed runs, with continuing heartbeat, each triggered ERR=15. Heartbeat alone did not restart. Compile 0 errors/warnings, program verification passed. Startup alignment, volatile origin, coast/backlash, unarmed modes and lack of hardware protection remain limitations; see OUTPUT_INTERFACE.md. Motors left disabled.

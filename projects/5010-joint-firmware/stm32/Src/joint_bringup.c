@@ -9,6 +9,8 @@
 #include "joint_safety.h"
 #include "joint_output_command.h"
 static volatile uint32_t joint_cmd_rejected;
+static volatile float joint_origin_motor_deg[2];
+static volatile uint8_t joint_zero_pending, joint_limit_armed;
 #include <stdio.h>
 
 static volatile uint8_t request; /* 1=GO1, 2=GO2, 3=STOP */
@@ -1096,6 +1098,8 @@ static void dual_live_once(void)
     dual_result = 2;
     dual_err = 0;
     dual_end_pending = 0;
+    joint_origin_motor_deg[0] = joint_origin_motor_deg[1] = 0.0f;
+    joint_zero_pending = joint_limit_armed = 0;
     dual_hold_mask = 0;
     dual_active = 0;
     dual_output_speed_mode[0] = dual_output_speed_mode[1] = 0;
@@ -1261,6 +1265,34 @@ static void dual_live_once(void)
             /* Unified mechanical coordinates: +d_iq_ref ALWAYS drives +deg and +rpm on BOTH axes */
             deg[i] = edir[i] * ((float)unwrapped[i] * 360.0f / 16384.0f);
         }
+        if (joint_zero_pending)
+        {
+            uint8_t pending;
+            primask = __get_PRIMASK(); __disable_irq();
+            pending = joint_zero_pending;
+            joint_zero_pending = 0;
+            for (i = 0; i < 2u; ++i)
+            {
+                if (!(pending & (uint8_t)(1u << i))) continue;
+                if (dual_algo == 0u && dual_submode[i] == 1u &&
+                    d_vel_rpm[i] < 2.0f && d_vel_rpm[i] > -2.0f)
+                {
+                    joint_origin_motor_deg[i] = deg[i];
+                    dual_target[i] = deg[i];
+                    joint_limit_armed |= (uint8_t)(1u << i);
+                }
+                else if (joint_cmd_rejected < 0xffffffffu) ++joint_cmd_rejected;
+            }
+            __set_PRIMASK(primask);
+        }
+        for (i = 0; i < 2u; ++i)
+        {
+            float displacement = (deg[i] - joint_origin_motor_deg[i]) / JOINT_GEAR_RATIO;
+            if ((joint_limit_armed & (uint8_t)(1u << i)) &&
+                (displacement > JOINT_OUTPUT_TRAVEL_LIMIT_DEG ||
+                 displacement < -JOINT_OUTPUT_TRAVEL_LIMIT_DEG))
+            { dual_result = 3; dual_err = 15; goto dual_finish; }
+        }
         if ((tick - last_vel_tick) >= 10u)
         {
             float dt_s = (float)(tick - last_vel_tick) * 0.001f;
@@ -1366,12 +1398,13 @@ static void dual_live_once(void)
             int32_t d0 = (int32_t)(deg[0] * 10.0f), d1 = (int32_t)(deg[1] * 10.0f);
             int32_t r0 = (int32_t)(rpm[0] * 10.0f), r1 = (int32_t)(rpm[1] * 10.0f);
             int32_t q0 = (int32_t)(d_iq_filt[0] * 100.0f), q1 = (int32_t)(d_iq_filt[1] * 100.0f);
-            int32_t jd0 = (int32_t)((float)d0 / JOINT_GEAR_RATIO), jd1 = (int32_t)((float)d1 / JOINT_GEAR_RATIO);
+            int32_t jd0 = (int32_t)((deg[0] - joint_origin_motor_deg[0]) * 10.0f / JOINT_GEAR_RATIO);
+            int32_t jd1 = (int32_t)((deg[1] - joint_origin_motor_deg[1]) * 10.0f / JOINT_GEAR_RATIO);
             int32_t jr0 = (int32_t)((float)r0 / JOINT_GEAR_RATIO), jr1 = (int32_t)((float)r1 / JOINT_GEAR_RATIO);
             last_tx = tick;
             HAL_GPIO_TogglePin(LED_STATUS_GPIO_Port, LED_STATUS_Pin);
             ln = snprintf(report_line, sizeof(report_line),
-                          "DUAL A=%u DEG=%s%ld.%ld,%s%ld.%ld RPM=%s%ld.%ld,%s%ld.%ld IQ=%s%ld.%02ld,%s%ld.%02ld JDEG=%s%ld.%ld,%s%ld.%ld JRPM=%s%ld.%ld,%s%ld.%ld JERR=%lu\r\n",
+                          "DUAL A=%u DEG=%s%ld.%ld,%s%ld.%ld RPM=%s%ld.%ld,%s%ld.%ld IQ=%s%ld.%02ld,%s%ld.%02ld JDEG=%s%ld.%ld,%s%ld.%ld JRPM=%s%ld.%ld,%s%ld.%ld JERR=%lu JARM=%u\r\n",
                           dual_algo,
                           d0 < 0 ? "-" : "", (long)((d0 < 0 ? -d0 : d0) / 10), (long)((d0 < 0 ? -d0 : d0) % 10),
                           d1 < 0 ? "-" : "", (long)((d1 < 0 ? -d1 : d1) / 10), (long)((d1 < 0 ? -d1 : d1) % 10),
@@ -1383,7 +1416,7 @@ static void dual_live_once(void)
                           jd1 < 0 ? "-" : "", (long)((jd1 < 0 ? -jd1 : jd1) / 10), (long)((jd1 < 0 ? -jd1 : jd1) % 10),
                           jr0 < 0 ? "-" : "", (long)((jr0 < 0 ? -jr0 : jr0) / 10), (long)((jr0 < 0 ? -jr0 : jr0) % 10),
                           jr1 < 0 ? "-" : "", (long)((jr1 < 0 ? -jr1 : jr1) / 10), (long)((jr1 < 0 ? -jr1 : jr1) % 10),
-                          (unsigned long)joint_cmd_rejected);
+                          (unsigned long)joint_cmd_rejected, joint_limit_armed);
             if (ln > 0 && ln < (int)sizeof(report_line))
                 (void)CDC_Transmit_FS((uint8_t *)report_line, (uint16_t)ln);
         }
@@ -1501,6 +1534,16 @@ static void dispatch_usb_cmd(const uint8_t *data, uint32_t length)
         live_last_cmd_ms = HAL_GetTick();
         if (!dual_active && !spin_active) { spin_stop = 0; foc_mode = 2; cal_mode = 0; request = 19u; }
     }
+    else if (length == 3u && data[0] == 'J' && data[1] == 'Z' &&
+             (data[2] == '1' || data[2] == '2'))
+    {
+        if (dual_active)
+        {
+            joint_zero_pending |= (uint8_t)(1u << (data[2] - '1'));
+            live_last_cmd_ms = HAL_GetTick();
+        }
+        else if (joint_cmd_rejected < 0xffffffffu) ++joint_cmd_rejected;
+    }
     else if (length == 2u && data[0] == 'J' && data[1] == 'H')
     {
         if (dual_active)
@@ -1517,7 +1560,7 @@ static void dispatch_usb_cmd(const uint8_t *data, uint32_t length)
             dual_algo = 0u;
             dual_submode[ax] = mode;
             dual_output_speed_mode[ax] = (uint8_t)(mode == 2u);
-            dual_target[ax] = target;
+            dual_target[ax] = target + (mode == 1u ? joint_origin_motor_deg[ax] : 0.0f);
             live_last_cmd_ms = HAL_GetTick();
         }
         else if (joint_cmd_rejected < 0xffffffffu)

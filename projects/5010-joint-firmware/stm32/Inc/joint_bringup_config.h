@@ -36,5 +36,7 @@
 #define JOINT_OUTPUT_SPEED_LIMIT_RPM 7.5f
 #define JOINT_OUTPUT_ACCEL_RPM_PER_S 3.0f
 #define JOINT_OUTPUT_LINK_TIMEOUT_MS 500u
+/* Motor-derived session cutoff, armed by JZ1/JZ2, not a physical endstop. */
+#define JOINT_OUTPUT_TRAVEL_LIMIT_DEG 10.0f
 
 #endif

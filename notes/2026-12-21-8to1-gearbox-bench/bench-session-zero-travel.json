@@ -1,0 +1,18 @@
+[
+  {
+    "axis": 1,
+    "target_output_rpm": 3,
+    "last_active": [
+      "DUAL A=0 DEG=65.2,-8.3 RPM=77.7,0.0 IQ=-0.03,0.05 JDEG=8.1,-0.4 JRPM=9.7,0.0 JERR=0 JARM=3"
+    ],
+    "end": "DUAL_END RES=3 ERR=15 FLT=0,0 CYC=147325,147325 E=15143,8441 ZERO=11505,8063"
+  },
+  {
+    "axis": 2,
+    "target_output_rpm": -3,
+    "last_active": [
+      "DUAL A=0 DEG=0.0,-63.6 RPM=0.0,-1.4 IQ=0.00,-0.38 JDEG=0.0,-7.0 JRPM=0.0,-0.1 JERR=0 JARM=3"
+    ],
+    "end": "DUAL_END RES=3 ERR=15 FLT=0,0 CYC=78282,78282 E=16219,12048 ZERO=16216,8060"
+  }
+]
