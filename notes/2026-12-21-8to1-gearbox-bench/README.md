@@ -130,3 +130,7 @@ No claim of better physical speed ripple or lower current from this short,
 non-identical sample set. Only commanded acceleration is explicitly bounded.
 Max sampled nominal Iq 0.51 A. Final STOP ERR=0 FLT=0,0.
 Desktop, board and portable ZIP updated, motors left disabled.
+
+## JV heartbeat timeout
+
+See OUTPUT_INTERFACE.md. 100-ms heartbeat sustained a +3 output-RPM run; withholding it caused ERR=14 received after 0.526 seconds from last host send. Heartbeat alone did not restart. STOP sent at end. Software timeout observation, not measured hardware latency. Board, desktop and ZIP updated.

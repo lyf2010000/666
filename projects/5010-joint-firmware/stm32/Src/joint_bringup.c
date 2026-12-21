@@ -1231,6 +1231,11 @@ static void dual_live_once(void)
             HAL_GPIO_ReadPin(flt_p[1], flt_pin[1]) == GPIO_PIN_RESET)
         { dual_result = 3; dual_err = 13; goto dual_finish; }
         if (spin_stop) { dual_result = 4; goto dual_finish; }
+        if (dual_algo == 0u &&
+            ((dual_output_speed_mode[0] && dual_submode[0] == 2u) ||
+             (dual_output_speed_mode[1] && dual_submode[1] == 2u)) &&
+            (int32_t)(tick - live_last_cmd_ms) > (int32_t)JOINT_OUTPUT_LINK_TIMEOUT_MS)
+        { dual_result = 3; dual_err = 14; goto dual_finish; }
         if ((tick - live_last_cmd_ms) > 60000u) { dual_result = 5; goto dual_finish; }
         for (i = 0; i < 2u; ++i)
         {
@@ -1495,6 +1500,11 @@ static void dispatch_usb_cmd(const uint8_t *data, uint32_t length)
         dual_algo = 5u;
         live_last_cmd_ms = HAL_GetTick();
         if (!dual_active && !spin_active) { spin_stop = 0; foc_mode = 2; cal_mode = 0; request = 19u; }
+    }
+    else if (length == 2u && data[0] == 'J' && data[1] == 'H')
+    {
+        if (dual_active)
+            live_last_cmd_ms = HAL_GetTick();
     }
     else if (length > 0u && data[0] == 'J')
     {

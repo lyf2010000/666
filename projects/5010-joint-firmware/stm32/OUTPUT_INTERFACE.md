@@ -49,3 +49,25 @@ Late-window encoder-derived means: +4.27/+5.78 and -4.94/-5.38 output RPM.
 Peak sampled nominal Iq <=0.51 A; telemetry does not bound actual peaks.
 Final STOP ERR=0 FLT=0,0. This does not validate instantaneous speed precision,
 actual output position, gear strength or operation with legs/linkages.
+
+## JV link watchdog (new behavior)
+
+When either axis is in JV speed mode, send JH heartbeat every 100 ms.
+More than 500 ms without a valid control command or JH disables BOTH axes,
+with DUAL_END RES=3 ERR=14. This also applies to JV=0 while outputs remain
+active. Expiry bypasses the acceleration ramp. Heartbeat alone never starts
+or restarts DUAL. Legacy V modes and position/algorithm modes keep their
+existing timeouts; this is not a universal link guard or hardware watchdog.
+
+Bench: continued heartbeat kept +/- output-speed control alive; withholding
+heartbeat during +3 output RPM produced ERR=14 received about 0.526 s after
+last host send. Resuming JH alone did not restart. This host observation is
+not a hardware shutdown latency measurement. Encoder/current guards remain.
+
+A bounded helper is included: install pyserial, then explicitly run
+python tools/joint_run.py --port COM5 --rpm 3 --seconds 3
+It starts DUAL (with alignment), runs both axes, sends heartbeat, ramps to
+zero and sends STOP in finally. No legs/linkages; require secured hardware.
+It uses uncalibrated sampled Iq as an additional 0.60-A nominal host guard,
+which is not independent phase-current protection. Compile/help checked;
+serial control sequence separately verified in the watchdog bench test.
