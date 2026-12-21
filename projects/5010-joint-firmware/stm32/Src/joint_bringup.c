@@ -8,10 +8,14 @@
 #include "Sguan_Math.h"
 #include "joint_safety.h"
 #include "joint_output_command.h"
+#include "joint_calibration_record.h"
+static uint16_t cal_ram_zero[2];
+static uint8_t cal_ram_valid;
 static volatile uint32_t joint_cmd_rejected;
 static volatile float joint_origin_motor_deg[2];
 static volatile uint8_t joint_zero_pending, joint_limit_armed;
 #include <stdio.h>
+#include <string.h>
 
 static volatile uint8_t request; /* 1=GO1, 2=GO2, 3=STOP */
 static volatile uint8_t fault_latched;
@@ -878,7 +882,7 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
         }
     }
     stop_outputs();
-    if (!power_stage_validated) { foc_result = 1; return; }
+    if (!power_stage_validated || !JOINT_ALLOW_LEGACY_ALIGNMENT) { foc_result = 1; return; }
     if (adc_diag_result) return;
     fault_latched = 0; /* clear stale latch; live DRV + nFAULT + ADC checks still run below */
     spin_active = 1;
@@ -1077,9 +1081,12 @@ foc_finish:
     request = 0;
 }
 
-static void dual_live_once(void)
+static void dual_live_once(uint8_t calibrate)
 {
     uint16_t reg0, reg1, mode, enc = 0, prev_e[2] = {0, 0};
+    uint16_t stored_zero[2];
+    uint32_t stored_sequence;
+    uint8_t zero_ready = 0;
     int32_t unwrapped[2] = {0, 0}, vel_prev[2] = {0, 0};
     float vel_int[2] = {0.0f, 0.0f};
     float vel_cmd_rpm[2] = {0.0f, 0.0f};
@@ -1115,6 +1122,11 @@ static void dual_live_once(void)
         d_zero_e[i] = d_end_e[i] = 0;
     }
     stop_outputs();
+    if (calibrate) cal_ram_valid = 0;
+    if (FOC_M1_POLE_PAIRS != 7.0f || FOC_M2_POLE_PAIRS != 7.0f ||
+        FOC_M1_ENC_DIR != 1.0f || FOC_M2_ENC_DIR != -1.0f ||
+        (!calibrate && !joint_cal_load(stored_zero, &stored_sequence)))
+    { dual_result = 2; dual_err = 16; dual_end_pending = 1; foc_mode = 0; return; }
     if (!power_stage_validated) { dual_result = 1; dual_err = 1; dual_end_pending = 1; foc_mode = 0; return; }
     if (adc_diag_result) { dual_err = 2; dual_end_pending = 1; foc_mode = 0; return; }
     fault_latched = 0; /* clear stale latch; live DRV + nFAULT + ADC checks still run below */
@@ -1179,6 +1191,8 @@ static void dual_live_once(void)
     }
     __set_PRIMASK(primask);
     if (dual_result != 5u) { dual_err = 10; goto dual_finish; }
+    if (calibrate)
+    {
     /* Soft-ramp alignment at electrical angle 0 (0 -> 0.016f over 150ms, hold 250ms) */
     start = HAL_GetTick();
     {
@@ -1207,6 +1221,7 @@ static void dual_live_once(void)
             if (spin_stop) { dual_result = 4; goto dual_finish; }
         }
     }
+    } /* Explicit calibration only; normal DUAL never aligns. */
     for (i = 0; i < 2u; ++i)
     {
         uint8_t retry;
@@ -1215,9 +1230,15 @@ static void dual_live_once(void)
             rc = read_encoder(espi[i], ecs_p[i], ecs_pin[i], &enc, &est);
         if (rc != HAL_OK)
         { dual_result = 2; dual_err = (uint8_t)(11u + i); goto dual_finish; }
-        d_zero_e[i] = d_end_e[i] = prev_e[i] = enc;
-        d_theta_e[i] = 0.0f;
+        float initial_theta;
+        d_zero_e[i] = calibrate ? enc : stored_zero[i];
+        d_end_e[i] = prev_e[i] = enc;
+        initial_theta = edir[i] * pp[i] * ((float)((int32_t)enc - d_zero_e[i]) * two_pi / 16384.0f);
+        while (initial_theta >= two_pi) initial_theta -= two_pi;
+        while (initial_theta < 0.0f) initial_theta += two_pi;
+        d_theta_e[i] = initial_theta;
     }
+    zero_ready = 1;
     joint_safety_encoder_refresh(&safety_test[0]);
     joint_safety_encoder_refresh(&safety_test[1]);
     foc_axis_on[0] = foc_axis_on[1] = 1;
@@ -1440,6 +1461,12 @@ dual_finish:
     (void)HAL_ADCEx_InjectedStop(&hadc4);
     if (spin_stop) dual_result = 4;
     else if (safety_fault_seen || fault_latched) dual_result = 3;
+    if (calibrate && zero_ready && !safety_fault_seen && !fault_latched &&
+        dual_err == 0u && (dual_result == 4u || dual_result == 5u))
+    {
+        cal_ram_zero[0] = d_zero_e[0]; cal_ram_zero[1] = d_zero_e[1];
+        cal_ram_valid = 1;
+    }
     joint_safety_disarm(&safety_test[0]);
     joint_safety_disarm(&safety_test[1]);
     dual_end_pending = 1;
@@ -1581,6 +1608,15 @@ static void dispatch_usb_cmd(const uint8_t *data, uint32_t length)
     }
     else if (spin_active || request == 3u)
         return;
+    else if (length == 7u && memcmp(data, "CALDUAL", 7u) == 0)
+    {
+        spin_stop = 0; foc_mode = 2; cal_mode = 0; dual_algo = 0;
+        dual_submode[0] = dual_submode[1] = 1;
+        dual_target[0] = dual_target[1] = 0.0f;
+        request = 22u;
+    }
+    else if (length == 5u && memcmp(data, "CINFO", 5u) == 0) request = 23u;
+    else if (length == 5u && memcmp(data, "CSAVE", 5u) == 0) request = 24u;
     else if (length >= 4u && data[0] == 'D' && data[1] == 'U' && data[2] == 'A' && data[3] == 'L')
     {
         spin_stop = 0;
@@ -1591,6 +1627,15 @@ static void dispatch_usb_cmd(const uint8_t *data, uint32_t length)
         dual_target[0] = dual_target[1] = 0.0f;
         request = 19u;
     }
+    else if (!JOINT_ALLOW_LEGACY_ALIGNMENT &&
+             ((length >= 2u && data[0] == 'G' && data[1] == 'O') ||
+              (length >= 3u && memcmp(data, "CAL", 3u) == 0) ||
+              (length >= 3u && memcmp(data, "FOC", 3u) == 0) ||
+              (length >= 3u && memcmp(data, "POS", 3u) == 0) ||
+              (length >= 3u && memcmp(data, "VEL", 3u) == 0) ||
+              (length >= 4u && memcmp(data, "LIVE", 4u) == 0) ||
+              (length >= 2u && data[0] == 'P' && (data[1] == 'U' || data[1] == 'V' || data[1] == 'W'))))
+        ++joint_cmd_rejected;
     else if (length >= 5u && data[0] == 'L' && data[1] == 'I' && data[2] == 'V' &&
              data[3] == 'E' && (data[4] == '1' || data[4] == '2'))
     {
@@ -1779,7 +1824,23 @@ void JointBringup_Poll(void)
     if (next == 19u)
     {
         request = 0;
-        dual_live_once();
+        dual_live_once(0u);
+    }
+    if (next == 22u) { request = 0; dual_live_once(1u); }
+    if (next == 23u || next == 24u)
+    {
+        uint16_t saved[2] = {0, 0}; uint32_t sequence = 0;
+        int result = -1, valid;
+        request = 0;
+        if (next == 24u)
+            result = (!spin_active && !dual_active && cal_ram_valid) ? joint_cal_save(cal_ram_zero) : 0;
+        valid = joint_cal_load(saved, &sequence);
+        n = snprintf(report_line, sizeof(report_line),
+                     "CALSTORE SAVE=%d VALID=%d SEQ=%lu ZERO=%u,%u RAM=%u\r\n",
+                     result, valid, (unsigned long)sequence, saved[0], saved[1], cal_ram_valid);
+        if (n > 0 && n < (int)sizeof(report_line))
+            (void)CDC_Transmit_FS((uint8_t*)report_line, (uint16_t)n);
+        return;
     }
     if (next == 3u) { stop_outputs(); request = 0; }
     if (dual_end_pending)

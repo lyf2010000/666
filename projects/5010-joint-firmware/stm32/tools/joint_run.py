@@ -52,7 +52,7 @@ def main():
         port.reset_input_buffer()
         send("STOP")
         window(0.3)
-        send("DUAL")  # Existing startup electrical alignment is still performed.
+        send("DUAL")  # Requires stored electrical calibration; normal DUAL does not align.
         if not window(1.3, active=True):
             raise RuntimeError("No active telemetry")
         send("JV1={0};JV2={0}".format(args.rpm))

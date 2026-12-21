@@ -1,3 +1,10 @@
+# Current startup behavior (supersedes earlier alignment notes below)
+
+Normal DUAL requires saved electrical calibration and does not force-align.
+See [persistent calibration](PERSISTENT_CALIBRATION.md). Only explicit
+CALDUAL aligns; legacy alignment commands are disabled. Mechanical session
+zero and JARM still require explicit setup after each new DUAL.
+
 # 8:1 output-shaft bench interface
 
 Encoders remain on motor shafts. New commands are accepted only while DUAL

@@ -138,3 +138,7 @@ See OUTPUT_INTERFACE.md. 100-ms heartbeat sustained a +3 output-RPM run; withhol
 ## Session origin and travel cutoff bench
 
 New JZ1/JZ2 captures a low-speed FREE-position pose and arms motor-derived +/-10-output-degree cutoff. JARM=3 verified. Small position commands responded with known static error. Separate M1 positive and M2 negative speed runs, with continuing heartbeat, each triggered ERR=15. Heartbeat alone did not restart. Compile 0 errors/warnings, program verification passed. Startup alignment, volatile origin, coast/backlash, unarmed modes and lack of hardware protection remain limitations; see OUTPUT_INTERFACE.md. Motors left disabled.
+
+## Persistent electrical calibration and normal startup without alignment
+
+See projects/5010-joint-firmware/stm32/PERSISTENT_CALIBRATION.md. Blank record refused DUAL (ERR=16, CYC=0); explicit CALDUAL + STOP produced saveable offsets. Two slots saved/read back; two MCU software resets retained SEQ=2. Normal DUAL ran at displaced positions without forced alignment, low-speed +/-2 output RPM test and subsequent hold both stopped without faults. Mechanical absolute origin, loaded legs, cold power-cycle, power-fail/ECC and independent current calibration remain unverified. Motors left off.

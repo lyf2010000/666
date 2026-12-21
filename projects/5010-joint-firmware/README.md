@@ -1,3 +1,9 @@
+# Latest update: persistent electrical calibration
+
+Normal DUAL now requires saved electrical calibration and skips startup
+alignment. Read [current startup and Flash layout](stm32/PERSISTENT_CALIBRATION.md)
+before using earlier commands. Mechanical zero still requires referencing.
+
 # 5010 关节驱动板固件（开发快照）
 
 本目录用于跨电脑查看和修改用户现有的 STM32G474 与 ESP32-C3 代码。记录日期：2026-12-21。

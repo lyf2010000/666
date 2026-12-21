@@ -5,6 +5,8 @@
  * current gain/polarity and shutdown have been validated on this board.
  * Software checks cannot certify the damaged power stage. */
 #define JOINT_POWER_STAGE_VALIDATED 1
+/* Keep legacy open-loop/alignment commands disabled; CALDUAL is explicit. */
+#define JOINT_ALLOW_LEGACY_ALIGNMENT 0
 #define JOINT_ALLOW_OPEN_LOOP_TEST JOINT_POWER_STAGE_VALIDATED
 /* About 4.0 A peak at nominal 3.3 V / 1 milliohm / gain 50; provisional,
  * NOT a calibrated current threshold or hardware short-circuit protection. */
