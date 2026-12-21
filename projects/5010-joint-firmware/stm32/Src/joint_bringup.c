@@ -47,13 +47,18 @@ static int16_t cal_align_da, cal_align_db;
 #define FOC_IQ_TARGET_A 0.35f
 #define FOC_IQ_POS_LIMIT_A 0.45f
 #define FOC_POS_KP_A_PER_COUNT 0.0004f
-#define FOC_DURATION_MS 3000u
-static volatile uint8_t foc_active, foc_mode, foc_result, foc_pos_mode;
+#define FOC_DURATION_MS 4000u
+#define FOC_VEL_KP_A_PER_RPM 0.004f
+#define FOC_VEL_KI_A_PER_RPM_STEP 0.0004f
+#define FOC_IQ_VEL_LIMIT_A 0.50f
+static volatile uint8_t foc_active, foc_mode, foc_result, foc_pos_mode; /* 0=CUR, 1=POS, 2=VEL */
 static volatile float foc_theta_e, foc_iq_ref, foc_id_ref;
 static volatile float foc_int_d, foc_int_q;
 static volatile float foc_id_filt, foc_iq_filt, foc_vd_out, foc_vq_out;
 static uint16_t foc_start_e, foc_end_e, foc_zero_e;
 static int32_t foc_pos_target, foc_pos_err;
+static int32_t foc_pos_err_snap[3];
+static float foc_vel_rpm, foc_vel_snap[3];
 static volatile uint32_t foc_isr_cycles;
 static float foc_id_snap[3], foc_iq_snap[3], foc_vq_snap[3];
 static uint8_t spin_stage; /* 1=inj, 2=arm, 3=irq_wait, 4=wake, 5=drv_chk, 6=moe_on, 7=run */
@@ -775,9 +780,10 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
     float pp = (motor == 2u) ? FOC_M2_POLE_PAIRS : FOC_M1_POLE_PAIRS;
     float edir = (motor == 2u) ? FOC_M2_ENC_DIR : FOC_M1_ENC_DIR;
     uint16_t reg0, reg1, mode, enc = 0, prev_enc = 0;
-    int32_t unwrapped = 0;
+    int32_t unwrapped = 0, vel_prev_unwrapped = 0;
     uint8_t est = 0;
-    uint32_t start, elapsed, primask;
+    uint32_t start, elapsed, last_vel_tick = 0, primask;
+    float vel_int = 0.0f;
     float two_pi = 6.2831853f;
     spin_axis = idx;
     foc_pos_mode = pos_mode;
@@ -790,10 +796,15 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
     foc_start_e = foc_end_e = foc_zero_e = 0;
     foc_pos_target = 0;
     foc_pos_err = 0;
+    foc_vel_rpm = 0.0f;
     {
         uint8_t k;
         for (k = 0; k < 3u; ++k)
+        {
             foc_id_snap[k] = foc_iq_snap[k] = foc_vq_snap[k] = 0.0f;
+            foc_vel_snap[k] = 0.0f;
+            foc_pos_err_snap[k] = 0;
+        }
     }
     stop_outputs();
     if (!power_stage_validated) { foc_result = 1; return; }
@@ -873,7 +884,7 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
     foc_iq_ref = 0.0f;
     foc_pos_target = 0;
     foc_active = 1;
-    start = HAL_GetTick();
+    start = last_vel_tick = HAL_GetTick();
     while ((elapsed = (HAL_GetTick() - start)) < FOC_DURATION_MS)
     {
         uint32_t tick = HAL_GetTick();
@@ -898,23 +909,41 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
             }
             foc_end_e = enc;
         }
-        if (pos_mode)
+        if ((tick - last_vel_tick) >= 10u)
         {
-            foc_pos_target = (elapsed < 600u) ? 0 : (int32_t)(edir * 4096.0f); /* +90 deg */
+            float dt_s = (float)(tick - last_vel_tick) * 0.001f;
+            float raw_rpm = ((float)(unwrapped - vel_prev_unwrapped) / 16384.0f) / dt_s * 60.0f;
+            vel_prev_unwrapped = unwrapped;
+            last_vel_tick = tick;
+            foc_vel_rpm += 0.35f * (raw_rpm - foc_vel_rpm);
+            if (pos_mode == 2u)
+            {
+                float target_rpm = (elapsed < 1000u) ? 60.0f : (elapsed < 2500u ? 120.0f : -60.0f);
+                float verr = (edir * target_rpm) - foc_vel_rpm;
+                vel_int = math_limit(vel_int + FOC_VEL_KI_A_PER_RPM_STEP * verr,
+                                     FOC_IQ_VEL_LIMIT_A, -FOC_IQ_VEL_LIMIT_A);
+                foc_iq_ref = math_limit(edir * (FOC_VEL_KP_A_PER_RPM * verr + vel_int),
+                                        FOC_IQ_VEL_LIMIT_A, -FOC_IQ_VEL_LIMIT_A);
+            }
+        }
+        if (pos_mode == 1u)
+        {
+            int32_t deg_counts = (elapsed < 800u) ? 0 : (elapsed < 1800u ? 4096 : (elapsed < 2800u ? 8192 : 0));
+            foc_pos_target = (int32_t)(edir * (float)deg_counts);
             foc_pos_err = foc_pos_target - unwrapped;
             foc_iq_ref = math_limit(edir * FOC_POS_KP_A_PER_COUNT * (float)foc_pos_err,
                                     FOC_IQ_POS_LIMIT_A, -FOC_IQ_POS_LIMIT_A);
         }
-        else
+        else if (pos_mode == 0u)
         {
             foc_iq_ref = (elapsed < 600u) ? 0.0f : FOC_IQ_TARGET_A;
         }
-        if (elapsed >= 500u && foc_vq_snap[0] == 0.0f && foc_id_snap[0] == 0.0f)
-        { foc_id_snap[0] = foc_id_filt; foc_iq_snap[0] = foc_iq_filt; foc_vq_snap[0] = foc_vq_out; }
-        if (elapsed >= 1500u && foc_vq_snap[1] == 0.0f && foc_id_snap[1] == 0.0f)
-        { foc_id_snap[1] = foc_id_filt; foc_iq_snap[1] = foc_iq_filt; foc_vq_snap[1] = foc_vq_out; }
-        if (elapsed >= 2700u && foc_vq_snap[2] == 0.0f && foc_id_snap[2] == 0.0f)
-        { foc_id_snap[2] = foc_id_filt; foc_iq_snap[2] = foc_iq_filt; foc_vq_snap[2] = foc_vq_out; }
+        if (elapsed >= 1650u && foc_vel_snap[0] == 0.0f && foc_pos_err_snap[0] == 0 && foc_id_snap[0] == 0.0f)
+        { foc_id_snap[0] = foc_id_filt; foc_iq_snap[0] = foc_iq_filt; foc_vq_snap[0] = foc_vq_out; foc_vel_snap[0] = foc_vel_rpm; foc_pos_err_snap[0] = foc_pos_err; }
+        if (elapsed >= 2650u && foc_vel_snap[1] == 0.0f && foc_pos_err_snap[1] == 0 && foc_id_snap[1] == 0.0f)
+        { foc_id_snap[1] = foc_id_filt; foc_iq_snap[1] = foc_iq_filt; foc_vq_snap[1] = foc_vq_out; foc_vel_snap[1] = foc_vel_rpm; foc_pos_err_snap[1] = foc_pos_err; }
+        if (elapsed >= 3800u && foc_vel_snap[2] == 0.0f && foc_pos_err_snap[2] == 0 && foc_id_snap[2] == 0.0f)
+        { foc_id_snap[2] = foc_id_filt; foc_iq_snap[2] = foc_iq_filt; foc_vq_snap[2] = foc_vq_out; foc_vel_snap[2] = foc_vel_rpm; foc_pos_err_snap[2] = foc_pos_err; }
     }
 foc_finish:
     foc_active = 0;
@@ -997,6 +1026,14 @@ void JointBringup_OnUsbPacket(const uint8_t *data, uint32_t length)
         foc_mode = 1;
         cal_mode = 0;
         request = (uint8_t)(data[3] == '1' ? 14u : 13u);
+    }
+    else if (length >= 4u && data[0] == 'V' && data[1] == 'E' && data[2] == 'L' &&
+             (data[3] == '1' || data[3] == '2'))
+    {
+        spin_stop = 0;
+        foc_mode = 1;
+        cal_mode = 0;
+        request = (uint8_t)(data[3] == '1' ? 16u : 15u);
     }
     else if (length >= 3u && data[0] == 'D' && data[1] == 'R' && data[2] == 'V')
         request = 4u;
@@ -1089,6 +1126,11 @@ void JointBringup_Poll(void)
         request = 0;
         foc_once((uint8_t)(next == 13u ? 2u : 1u), 1u);
     }
+    if (next == 15u || next == 16u)
+    {
+        request = 0;
+        foc_once((uint8_t)(next == 15u ? 2u : 1u), 2u);
+    }
     if (next == 3u) { stop_outputs(); request = 0; }
     if ((HAL_GetTick() - last_report) < JOINT_DIAGNOSTIC_PERIOD_MS)
         return;
@@ -1126,14 +1168,28 @@ void JointBringup_Poll(void)
                      HAL_GPIO_ReadPin(M1_DRV_EN_GPIO_Port, M1_DRV_EN_Pin),
                      HAL_GPIO_ReadPin(M2_DRV_EN_GPIO_Port, M2_DRV_EN_Pin));
     if (foc_mode && foc_result)
-        n = snprintf(report_line, sizeof(report_line),
-                     "%s=M%u RES=%u FLT=%u CYC=%lu E=%u->%u ERR=%ld D0=%.2f,%.2f,%.3f D1=%.2f,%.2f,%.3f D2=%.2f,%.2f,%.3f\r\n",
-                     foc_pos_mode ? "POS" : "FOC", (unsigned)(spin_axis + 1u),
-                     foc_result, safety_test[spin_axis].fault, (unsigned long)foc_isr_cycles,
-                     foc_start_e, foc_end_e, (long)foc_pos_err,
-                     foc_id_snap[0], foc_iq_snap[0], foc_vq_snap[0],
-                     foc_id_snap[1], foc_iq_snap[1], foc_vq_snap[1],
-                     foc_id_snap[2], foc_iq_snap[2], foc_vq_snap[2]);
+    {
+        if (foc_pos_mode == 2u)
+            n = snprintf(report_line, sizeof(report_line),
+                         "VEL=M%u RES=%u FLT=%u CYC=%lu RPM=%.1f,%.1f,%.1f IQ=%.2f,%.2f,%.2f\r\n",
+                         (unsigned)(spin_axis + 1u), foc_result, safety_test[spin_axis].fault,
+                         (unsigned long)foc_isr_cycles,
+                         foc_vel_snap[0], foc_vel_snap[1], foc_vel_snap[2],
+                         foc_iq_snap[0], foc_iq_snap[1], foc_iq_snap[2]);
+        else if (foc_pos_mode == 1u)
+            n = snprintf(report_line, sizeof(report_line),
+                         "POS=M%u RES=%u FLT=%u CYC=%lu E=%u->%u ERR=%ld,%ld,%ld\r\n",
+                         (unsigned)(spin_axis + 1u), foc_result, safety_test[spin_axis].fault,
+                         (unsigned long)foc_isr_cycles, foc_start_e, foc_end_e,
+                         (long)foc_pos_err_snap[0], (long)foc_pos_err_snap[1], (long)foc_pos_err_snap[2]);
+        else
+            n = snprintf(report_line, sizeof(report_line),
+                         "FOC=M%u RES=%u FLT=%u CYC=%lu E=%u->%u D=%.2f,%.2f,%.3f|%.2f,%.2f,%.3f\r\n",
+                         (unsigned)(spin_axis + 1u), foc_result, safety_test[spin_axis].fault,
+                         (unsigned long)foc_isr_cycles, foc_start_e, foc_end_e,
+                         foc_id_snap[0], foc_iq_snap[0], foc_vq_snap[0],
+                         foc_id_snap[2], foc_iq_snap[2], foc_vq_snap[2]);
+    }
     else if (cal_mode && cal_result)
         n = snprintf(report_line, sizeof(report_line),
                      "CAL=M%u RES=%u OK=%u FLT=%u ZERO=%u END=%u DELTA=%ld ALN=%d,%d IA=%d,%d IB=%d,%d\r\n",
