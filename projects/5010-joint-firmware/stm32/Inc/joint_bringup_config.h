@@ -27,4 +27,7 @@
 /* Must match TIM1/TIM8 Period in tim.c and the final CubeMX .ioc. */
 #define JOINT_PWM_PERIOD_TICKS 3400u
 
+/* Nominal 5 ms at 25 kHz; provisional bench limit, not certified timing. */
+#define JOINT_ENCODER_TIMEOUT_CYCLES 125u
+
 #endif

@@ -15,6 +15,7 @@ void joint_safety_init(volatile joint_safety_t *s)
     s->fault = JOINT_FAULT_NONE;
     s->offset_a = s->offset_b = s->max_delta_counts = 0;
     s->last_sample_ms = s->sample_timeout_ms = 0;
+    s->encoder_age_cycles = 0;
 }
 
 int joint_safety_arm(volatile joint_safety_t *s, uint16_t a, uint16_t b, uint16_t limit, uint32_t timeout,
@@ -86,4 +87,25 @@ void joint_safety_disarm(volatile joint_safety_t *s)
 void joint_safety_adc_fault(volatile joint_safety_t *s)
 {
     fault(s, JOINT_FAULT_ADC);
+}
+
+void joint_safety_encoder_refresh(volatile joint_safety_t *s)
+{
+    if (s->state == JOINT_SAFE_READY)
+        s->encoder_age_cycles = 0;
+}
+void joint_safety_encoder_tick(volatile joint_safety_t *s, uint32_t limit_cycles)
+{
+    if (s->state != JOINT_SAFE_READY)
+        return;
+    if (limit_cycles == 0u)
+    {
+        fault(s, JOINT_FAULT_CONFIG);
+        return;
+    }
+    /* Saturate: prolonged outage must never wrap to healthy. */
+    if (s->encoder_age_cycles < limit_cycles)
+        ++s->encoder_age_cycles;
+    if (s->encoder_age_cycles >= limit_cycles)
+        fault(s, JOINT_FAULT_ENCODER);
 }

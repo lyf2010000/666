@@ -215,6 +215,16 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
         stop_outputs();
         return;
     }
+    if ((dual_active && foc_axis_on[idx]) || (foc_active && idx == spin_axis))
+    {
+        joint_safety_encoder_tick(&safety_test[idx], JOINT_ENCODER_TIMEOUT_CYCLES);
+        if (safety_test[idx].state != JOINT_SAFE_READY)
+        {
+            safety_fault_seen = 1;
+            stop_outputs();
+            return;
+        }
+    }
     if (dual_active && foc_axis_on[idx])
     {
         TIM_TypeDef *tinst = (idx == 1u) ? TIM8 : TIM1;
@@ -946,6 +956,7 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
     foc_id_ref = 0.0f;
     foc_iq_ref = 0.0f;
     foc_pos_target = 0;
+    joint_safety_encoder_refresh(&safety_test[idx]);
     foc_active = 1;
     start = last_vel_tick = HAL_GetTick();
     if (pos_mode == 3u) live_last_cmd_ms = start;
@@ -971,7 +982,10 @@ static void foc_once(uint8_t motor, uint8_t pos_mode)
                 float th = edir * pp * ((float)d * two_pi / 16384.0f);
                 while (th >= two_pi) th -= two_pi;
                 while (th < 0.0f) th += two_pi;
+                primask = __get_PRIMASK(); __disable_irq();
                 foc_theta_e = th;
+                joint_safety_encoder_refresh(&safety_test[idx]);
+                __set_PRIMASK(primask);
             }
             foc_end_e = enc;
         }
@@ -1196,6 +1210,8 @@ static void dual_live_once(void)
         d_zero_e[i] = d_end_e[i] = prev_e[i] = enc;
         d_theta_e[i] = 0.0f;
     }
+    joint_safety_encoder_refresh(&safety_test[0]);
+    joint_safety_encoder_refresh(&safety_test[1]);
     foc_axis_on[0] = foc_axis_on[1] = 1;
     dual_active = 1;
     start = last_vel_tick = live_last_cmd_ms = HAL_GetTick();
@@ -1228,6 +1244,7 @@ static void dual_live_once(void)
                     while (th < 0.0f) th += two_pi;
                     primask = __get_PRIMASK(); __disable_irq();
                     d_theta_e[i] = th;
+                    joint_safety_encoder_refresh(&safety_test[i]);
                     __set_PRIMASK(primask);
                 }
                 d_end_e[i] = enc;
