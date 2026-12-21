@@ -143,7 +143,19 @@ DUAL_END RES=4 FLT=0,0 CYC=100078,100078 E=16263,13311
 - `FREE`：切回独立控制（`P1/P2=<deg>`、`V1/V2=<RPM>`、`T1/T2=<A>`）
 - `STOP`：立即关断双轴
 
-## 12. 待办与安全提示
+## 12. 6S 安全加固、Bug 修复与实板烟雾验证
+
+- **修复的关键问题**：
+  1. **M2 正反馈符号 Bug**：统一两轴机械坐标（`deg[i] = edir[i] * ...`、`rpm[i] = edir[i] * ...`），消除 `SPRING/HAPTIC/DETENT/WAVE` 中重复乘 `edir[i]` 及阻尼反号问题。
+  2. **6S 限幅与软启动**：`FOC_MAX_MOD` 统一收紧至 `0.045f`、`JOINT_M1/M2_MODULATION = 0.018f`，`DUAL` 对齐改为 `150ms` 软斜坡（`0 → 0.016f`）。
+  3. **超时竞态 Bug（`joint_safety.c`）**：将 `(uint32_t)(now - last_sample_ms) > timeout` 改为 `(int32_t)(now - last_sample_ms) > (int32_t)timeout`，防止 20kHz ADC 中断抢占 `SysTick` 后产生无符号下溢假超时（`FLT=4`）。
+  4. **CLI 与鲁棒性**：加入 40B 行缓冲（自动大写、去前导空格、`\r/\n/;` 分隔且兼容无换行包）；切 `FREE` 或从算法切单轴 `P/V/T` 时自动锁定当前角度并清零 `vel_int`；`DUAL`/`FOC` 启动前清旧 `fault_latched`（实时 DRV / `nFAULT` / ADC 校验仍每次必查）；初始化读编码器增加最多 5 次重试；`DUAL_END` 改为单次发送并补全 `ERR=11/12/13`。
+- **6S 实板烟雾验证（`COM11`, `0 errors, 0 warnings, 54 objects`）**：
+  - 顺序执行 `DUAL → SPRING → DETENT → HAPTIC → SYNC → WAVE → FREE → stop`：全部平滑稳定，无震荡或失控；`WAVE` 两轴反相摆动 `-74.2,70.6 → -11.1,10.2 → 55.0,-63.7 → 87.2,-89.7°`；`FREE` 立即保持 `87.0,-89.1°`。
+  - 小写 `stop` 返回单次 `DUAL_END RES=4 ERR=0 FLT=0,0 CYC=105078,105078`，随后恢复正常 `E1/E2` 待机心跳（不刷屏）。
+  - 无复位二次启动 `DUAL → STOP` 返回单次 `DUAL_END RES=4 ERR=0 FLT=0,0 CYC=10084,10084`。
+
+## 13. 待办与安全提示
 
 - `TIM1/TIM8` 硬件 `BKIN` 刹车仍为 `TIM_BREAK_DISABLE`，目前依赖 `EXTI15_10` 与软件电流保护（`124` 计数，名义约 `2.0A` 峰值，未校准）。
 - 提高母线电压（如接 6S 24V 电池）或切入 SguanFOC 闭环前，需完成：电流增益校准、M1 极对数复测、硬件 `BKIN` 启用与急停验证。

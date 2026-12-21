@@ -43,7 +43,7 @@ void joint_safety_sample(volatile joint_safety_t *s, uint16_t a, uint16_t b, uin
     int32_t da, db, dc;
     if (s->state != JOINT_SAFE_READY)
         return;
-    if ((uint32_t)(now - s->last_sample_ms) > s->sample_timeout_ms)
+    if ((int32_t)(now - s->last_sample_ms) > (int32_t)s->sample_timeout_ms)
     {
         fault(s, JOINT_FAULT_TIMEOUT);
         return;
@@ -68,7 +68,8 @@ void joint_safety_sample(volatile joint_safety_t *s, uint16_t a, uint16_t b, uin
 
 void joint_safety_check_timeout(volatile joint_safety_t *s, uint32_t now)
 {
-    if (s->state == JOINT_SAFE_READY && (uint32_t)(now - s->last_sample_ms) > s->sample_timeout_ms)
+    if (s->state == JOINT_SAFE_READY &&
+        (int32_t)(now - s->last_sample_ms) > (int32_t)s->sample_timeout_ms)
         fault(s, JOINT_FAULT_TIMEOUT);
 }
 

@@ -14,8 +14,8 @@
  * opposite electrical direction after the mechanical mounting is verified. */
 #define JOINT_M1_ELECTRICAL_HZ 6.0f
 #define JOINT_M2_ELECTRICAL_HZ 6.0f
-#define JOINT_M1_MODULATION 0.028f
-#define JOINT_M2_MODULATION 0.035f
+#define JOINT_M1_MODULATION 0.018f
+#define JOINT_M2_MODULATION 0.018f
 #define JOINT_M1_DIRECTION 1.0f
 #define JOINT_M2_DIRECTION 1.0f
 #define JOINT_TEST_DURATION_MS 3000u
