@@ -73,3 +73,26 @@ Existing position control is PD with no position integral. Static error under
 friction is possible; no claim is made that friction alone causes the measured
 errors. Current calibration and electrical-zero accuracy remain unverified.
 The unrelated timing candidate remains rejected; only diagnostics changed.
+
+## Forward/reverse rotation acceptance
+
+Active firmware 8628f30; no control changes in this test. Each nonzero
+speed segment lasted about 5.2 seconds, with zero-speed segments between.
+Means use late-window encoder angle difference divided by host arrival time.
+
+| Motor target RPM | M1 mean RPM | M2 mean RPM | Inferred output M1/M2 RPM |
+|---|---|---|---|
+| +60 | +60.04 | +59.80 | +7.51 / +7.48 |
+| -60 | -60.98 | -60.73 | -7.62 / -7.59 |
+| final 0 | 0.00 | 0.00 | 0.00 / 0.00 |
+
+Maximum sampled Iq telemetry during positive run: 0.35/0.50 A;
+negative run: 0.35/0.46 A. Values use uncalibrated nominal current conversion;
+250-ms telemetry does not bound instantaneous current peaks.
+Final STOP: RES=4 ERR=0 FLT=0,0 CYC=358540,358540.
+
+Both axes passed this limited short-run direction, mean-speed and stop test.
+No claim of precise instantaneous speed regulation, long-run reliability,
+load/thermal capability, output-shaft accuracy or full protection validation.
+No output-shaft sensor is installed; output RPM is motor RPM / 8.
+Motors left disabled at session end. Legs/linkages remain uninstalled.
