@@ -61,7 +61,7 @@ static volatile float d_id_filt[2], d_iq_filt[2], d_vd_out[2], d_vq_out[2];
 static volatile uint32_t d_isr_cycles[2];
 static uint16_t d_zero_e[2], d_end_e[2];
 static float d_vel_rpm[2];
-static uint8_t dual_result;
+static uint8_t dual_result, dual_err;
 static volatile uint8_t live_submode; /* 0=T(Iq), 1=P(deg), 2=V(rpm) */
 static volatile float live_target;
 static volatile uint32_t live_last_cmd_ms;
@@ -1056,6 +1056,7 @@ static void dual_live_once(void)
     const float pp[2] = {FOC_M1_POLE_PAIRS, FOC_M2_POLE_PAIRS};
     const float edir[2] = {FOC_M1_ENC_DIR, FOC_M2_ENC_DIR};
     dual_result = 2;
+    dual_err = 0;
     dual_active = 0;
     foc_axis_on[0] = foc_axis_on[1] = 0;
     for (i = 0; i < 2u; ++i)
@@ -1067,21 +1068,22 @@ static void dual_live_once(void)
         d_zero_e[i] = d_end_e[i] = 0;
     }
     stop_outputs();
-    if (!power_stage_validated) { dual_result = 1; return; }
-    if (adc_diag_result || fault_latched) return;
+    if (!power_stage_validated) { dual_result = 1; dual_err = 1; return; }
+    if (adc_diag_result) { dual_err = 2; return; }
+    fault_latched = 0; /* clear stale latch; live DRV + nFAULT + ADC checks still run below */
     spin_active = 1;
     read_injected_diagnostics();
-    if (injected_result != 3u || spin_stop) goto dual_finish;
+    if (injected_result != 3u || spin_stop) { dual_err = 3; goto dual_finish; }
     for (i = 0; i < 2u; ++i)
     {
         if (injected_values[i * 2u] < 1900u || injected_values[i * 2u] > 2200u ||
             injected_values[i * 2u + 1u] < 1900u || injected_values[i * 2u + 1u] > 2200u)
-            goto dual_finish;
+        { dual_err = 4; goto dual_finish; }
         joint_safety_init(&safety_test[i]);
         if (!joint_safety_arm(&safety_test[i], injected_values[i * 2u],
                               injected_values[i * 2u + 1u],
                               JOINT_TRIAL_CURRENT_COUNTS, 2u, HAL_GetTick()))
-            goto dual_finish;
+        { dual_err = 5; goto dual_finish; }
     }
     safety_test_inject = 0;
     safety_irq_count[0] = safety_irq_count[1] = 0;
@@ -1090,24 +1092,24 @@ static void dual_live_once(void)
     if (HAL_ADCEx_InjectedStart(&hadc2) != HAL_OK || HAL_ADCEx_InjectedStart_IT(&hadc1) != HAL_OK ||
         HAL_ADCEx_InjectedStart(&hadc4) != HAL_OK || HAL_ADCEx_InjectedStart_IT(&hadc3) != HAL_OK ||
         HAL_TIM_Base_Start(&htim8) != HAL_OK || HAL_TIM_Base_Start(&htim1) != HAL_OK)
-        goto dual_finish;
+    { dual_err = 6; goto dual_finish; }
     start = HAL_GetTick();
     while ((safety_irq_count[0] < 128u || safety_irq_count[1] < 128u) && !safety_fault_seen && !spin_stop)
-        if ((HAL_GetTick() - start) > 20u) goto dual_finish;
-    if (safety_fault_seen || spin_stop) goto dual_finish;
+        if ((HAL_GetTick() - start) > 20u) { dual_err = 7; goto dual_finish; }
+    if (safety_fault_seen || spin_stop) { dual_err = 7; goto dual_finish; }
     driver_diagnostic_active = 1;
     HAL_GPIO_WritePin(M1_DRV_EN_GPIO_Port, M1_DRV_EN_Pin, GPIO_PIN_SET);
     HAL_GPIO_WritePin(M2_DRV_EN_GPIO_Port, M2_DRV_EN_Pin, GPIO_PIN_SET);
     start = HAL_GetTick();
     while ((HAL_GetTick() - start) < JOINT_DRIVER_WAKE_MS)
-        if (spin_stop || safety_fault_seen) goto dual_finish;
+        if (spin_stop || safety_fault_seen) { dual_err = 8; goto dual_finish; }
     for (i = 0; i < 2u; ++i)
     {
         if (drv_read(cs_p[i], cs_pin[i], 0, &reg0) != HAL_OK ||
             drv_read(cs_p[i], cs_pin[i], 1, &reg1) != HAL_OK ||
             drv_read(cs_p[i], cs_pin[i], 2, &mode) != HAL_OK ||
             reg0 || reg1 || (mode & 0x60u))
-            goto dual_finish;
+        { dual_err = (uint8_t)(8u + i); goto dual_finish; }
     }
     primask = __get_PRIMASK(); __disable_irq();
     fault_latched = 0;
@@ -1129,7 +1131,7 @@ static void dual_live_once(void)
         dual_result = 5;
     }
     __set_PRIMASK(primask);
-    if (dual_result != 5u) goto dual_finish;
+    if (dual_result != 5u) { dual_err = 10; goto dual_finish; }
     {
         float du, dv, dw;
         (void)math_svpwm(0.018f, 0.0f, &du, &dv, &dw); /* gentle on both 12V and 6S */
@@ -1276,6 +1278,7 @@ static void dual_live_once(void)
         {
             int ln;
             last_tx = tick;
+            HAL_GPIO_TogglePin(LED_STATUS_GPIO_Port, LED_STATUS_Pin);
             ln = snprintf(report_line, sizeof(report_line),
                           "DUAL A=%u E=%u,%u RPM=%.1f,%.1f IQ=%.2f,%.2f\r\n",
                           dual_algo, d_end_e[0], d_end_e[1], d_vel_rpm[0], d_vel_rpm[1],
@@ -1363,30 +1366,35 @@ void JointBringup_OnUsbPacket(const uint8_t *data, uint32_t length)
         dual_algo = 0u;
         live_last_cmd_ms = HAL_GetTick();
     }
-    else if (dual_active && length >= 4u && data[0] == 'S' && data[1] == 'Y' && data[2] == 'N' && data[3] == 'C')
+    else if (length >= 4u && data[0] == 'S' && data[1] == 'Y' && data[2] == 'N' && data[3] == 'C')
     {
         dual_algo = 1u;
         live_last_cmd_ms = HAL_GetTick();
+        if (!dual_active && !spin_active) { spin_stop = 0; foc_mode = 2; cal_mode = 0; request = 19u; }
     }
-    else if (dual_active && length >= 6u && data[0] == 'H' && data[1] == 'A' && data[2] == 'P' && data[3] == 'T' && data[4] == 'I' && data[5] == 'C')
+    else if (length >= 6u && data[0] == 'H' && data[1] == 'A' && data[2] == 'P' && data[3] == 'T' && data[4] == 'I' && data[5] == 'C')
     {
         dual_algo = 2u;
         live_last_cmd_ms = HAL_GetTick();
+        if (!dual_active && !spin_active) { spin_stop = 0; foc_mode = 2; cal_mode = 0; request = 19u; }
     }
-    else if (dual_active && length >= 6u && data[0] == 'S' && data[1] == 'P' && data[2] == 'R' && data[3] == 'I' && data[4] == 'N' && data[5] == 'G')
+    else if (length >= 6u && data[0] == 'S' && data[1] == 'P' && data[2] == 'R' && data[3] == 'I' && data[4] == 'N' && data[5] == 'G')
     {
         dual_algo = 3u;
         live_last_cmd_ms = HAL_GetTick();
+        if (!dual_active && !spin_active) { spin_stop = 0; foc_mode = 2; cal_mode = 0; request = 19u; }
     }
-    else if (dual_active && length >= 6u && data[0] == 'D' && data[1] == 'E' && data[2] == 'T' && data[3] == 'E' && data[4] == 'N' && data[5] == 'T')
+    else if (length >= 6u && data[0] == 'D' && data[1] == 'E' && data[2] == 'T' && data[3] == 'E' && data[4] == 'N' && data[5] == 'T')
     {
         dual_algo = 4u;
         live_last_cmd_ms = HAL_GetTick();
+        if (!dual_active && !spin_active) { spin_stop = 0; foc_mode = 2; cal_mode = 0; request = 19u; }
     }
-    else if (dual_active && length >= 4u && data[0] == 'W' && data[1] == 'A' && data[2] == 'V' && data[3] == 'E')
+    else if (length >= 4u && data[0] == 'W' && data[1] == 'A' && data[2] == 'V' && data[3] == 'E')
     {
         dual_algo = 5u;
         live_last_cmd_ms = HAL_GetTick();
+        if (!dual_active && !spin_active) { spin_stop = 0; foc_mode = 2; cal_mode = 0; request = 19u; }
     }
     else if (dual_active && length >= 4u && data[2] == '=' &&
              (data[0] == 'T' || data[0] == 'P' || data[0] == 'V') &&
@@ -1574,6 +1582,14 @@ void JointBringup_Poll(void)
     if ((HAL_GetTick() - last_report) < JOINT_DIAGNOSTIC_PERIOD_MS)
         return;
     last_report = HAL_GetTick();
+    {
+        static uint8_t led_div;
+        if (++led_div >= 2u)
+        {
+            led_div = 0;
+            HAL_GPIO_TogglePin(LED_STATUS_GPIO_Port, LED_STATUS_Pin);
+        }
+    }
     e1 = read_encoder(&hspi1, ENC1_CS_GPIO_Port, ENC1_CS_Pin, &a1, &s1);
     e2 = read_encoder(&hspi3, ENC2_CS_GPIO_Port, ENC2_CS_Pin, &a2, &s2);
     n = snprintf(
@@ -1608,8 +1624,8 @@ void JointBringup_Poll(void)
                      HAL_GPIO_ReadPin(M2_DRV_EN_GPIO_Port, M2_DRV_EN_Pin));
     if (foc_mode == 2u && dual_result)
         n = snprintf(report_line, sizeof(report_line),
-                     "DUAL_END RES=%u FLT=%u,%u CYC=%lu,%lu E=%u,%u\r\n",
-                     dual_result, safety_test[0].fault, safety_test[1].fault,
+                     "DUAL_END RES=%u ERR=%u FLT=%u,%u CYC=%lu,%lu E=%u,%u\r\n",
+                     dual_result, dual_err, safety_test[0].fault, safety_test[1].fault,
                      (unsigned long)d_isr_cycles[0], (unsigned long)d_isr_cycles[1],
                      d_end_e[0], d_end_e[1]);
     else if (foc_mode && foc_result)
