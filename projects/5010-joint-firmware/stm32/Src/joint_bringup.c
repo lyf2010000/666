@@ -35,20 +35,25 @@ static volatile int16_t cal_min_da, cal_max_da, cal_min_db, cal_max_db;
 static volatile uint8_t cal_track_peak;
 static int16_t cal_align_da, cal_align_db;
 
-/* SguanFOC closed-loop Id/Iq current-loop state (M2 bench stage) */
+/* SguanFOC closed-loop Id/Iq current-loop & position-loop state */
 #define FOC_CURRENT_A_PER_COUNT (3.3f / 4096.0f / (0.001f * 50.0f))
+#define FOC_M1_POLE_PAIRS 7.0f
 #define FOC_M2_POLE_PAIRS 7.0f
+#define FOC_M1_ENC_DIR (-1.0f)
 #define FOC_M2_ENC_DIR (-1.0f)
-#define FOC_MAX_MOD 0.045f
-#define FOC_KP_MOD_PER_A 0.04f
-#define FOC_KI_MOD_PER_A_STEP 0.0015f
+#define FOC_MAX_MOD 0.08f
+#define FOC_KP_MOD_PER_A 0.06f
+#define FOC_KI_MOD_PER_A_STEP 0.002f
 #define FOC_IQ_TARGET_A 0.35f
+#define FOC_IQ_POS_LIMIT_A 0.45f
+#define FOC_POS_KP_A_PER_COUNT 0.0004f
 #define FOC_DURATION_MS 3000u
-static volatile uint8_t foc_active, foc_mode, foc_result;
+static volatile uint8_t foc_active, foc_mode, foc_result, foc_pos_mode;
 static volatile float foc_theta_e, foc_iq_ref, foc_id_ref;
 static volatile float foc_int_d, foc_int_q;
 static volatile float foc_id_filt, foc_iq_filt, foc_vd_out, foc_vq_out;
 static uint16_t foc_start_e, foc_end_e, foc_zero_e;
+static int32_t foc_pos_target, foc_pos_err;
 static volatile uint32_t foc_isr_cycles;
 static float foc_id_snap[3], foc_iq_snap[3], foc_vq_snap[3];
 static uint8_t spin_stage; /* 1=inj, 2=arm, 3=irq_wait, 4=wake, 5=drv_chk, 6=moe_on, 7=run */
@@ -187,10 +192,11 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
         stop_outputs();
         return;
     }
-    if (foc_active && idx == 1u)
+    if (foc_active && idx == spin_axis)
     {
-        SguanQ ia = (SguanQ)((int32_t)a - (int32_t)safety_test[1].offset_a) * FOC_CURRENT_A_PER_COUNT;
-        SguanQ ib = (SguanQ)((int32_t)b - (int32_t)safety_test[1].offset_b) * FOC_CURRENT_A_PER_COUNT;
+        TIM_TypeDef *tinst = (idx == 1u) ? TIM8 : TIM1;
+        SguanQ ia = (SguanQ)((int32_t)a - (int32_t)safety_test[idx].offset_a) * FOC_CURRENT_A_PER_COUNT;
+        SguanQ ib = (SguanQ)((int32_t)b - (int32_t)safety_test[idx].offset_b) * FOC_CURRENT_A_PER_COUNT;
         SguanQ i_alpha, i_beta, i_d, i_q, sn, cs, err_d, err_q, ud, uq, u_alpha, u_beta, du, dv, dw;
         math_clarke0(&i_alpha, &i_beta, ia, ib);
         math_sin_cos(foc_theta_e, &sn, &cs);
@@ -205,9 +211,9 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
         (void)math_svpwm(u_alpha, u_beta, &du, &dv, &dw);
         if (du >= 0.0f && du <= 1.0f && dv >= 0.0f && dv <= 1.0f && dw >= 0.0f && dw <= 1.0f)
         {
-            TIM8->CCR1 = (uint32_t)(du * JOINT_PWM_PERIOD_TICKS);
-            TIM8->CCR2 = (uint32_t)(dv * JOINT_PWM_PERIOD_TICKS);
-            TIM8->CCR3 = (uint32_t)(dw * JOINT_PWM_PERIOD_TICKS);
+            tinst->CCR1 = (uint32_t)(du * JOINT_PWM_PERIOD_TICKS);
+            tinst->CCR2 = (uint32_t)(dv * JOINT_PWM_PERIOD_TICKS);
+            tinst->CCR3 = (uint32_t)(dw * JOINT_PWM_PERIOD_TICKS);
         }
         foc_id_filt += 0.05f * (i_d - foc_id_filt);
         foc_iq_filt += 0.05f * (i_q - foc_iq_filt);
@@ -600,13 +606,13 @@ static void cal_once(uint8_t motor)
     ADC_HandleTypeDef *adc_m = (motor == 2u) ? &hadc3 : &hadc1;
     ADC_HandleTypeDef *adc_s = (motor == 2u) ? &hadc4 : &hadc2;
     uint8_t idx = (motor == 2u) ? 1u : 0u;
-    float mod = (motor == 2u) ? JOINT_M2_MODULATION : JOINT_M1_MODULATION;
+    float mod = 0.032f;
     uint16_t reg0, reg1, mode, prev_e = 0, cur_e = 0;
     uint8_t est = 0;
     uint32_t start, now, last_enc, primask;
     float angle = 0.0f;
     const float target_angle = 4.0f * 6.2831853f; /* 4 electrical revs */
-    const float cal_hz = 2.0f;
+    const float cal_hz = 1.5f;
     spin_axis = idx;
     cal_result = 2;
     cal_ok = 0;
@@ -751,13 +757,30 @@ cal_finish:
     request = 0;
 }
 
-static void foc_m2_once(void)
+static void foc_once(uint8_t motor, uint8_t pos_mode)
 {
-    uint16_t reg0, reg1, mode, enc = 0;
+    TIM_HandleTypeDef *tim = (motor == 2u) ? &htim8 : &htim1;
+    SPI_HandleTypeDef *espi = (motor == 2u) ? &hspi3 : &hspi1;
+    GPIO_TypeDef *ecs_port = (motor == 2u) ? ENC2_CS_GPIO_Port : ENC1_CS_GPIO_Port;
+    uint16_t ecs_pin = (motor == 2u) ? ENC2_CS_Pin : ENC1_CS_Pin;
+    GPIO_TypeDef *cs_port = (motor == 2u) ? M2_DRV_CS_GPIO_Port : M1_DRV_CS_GPIO_Port;
+    uint16_t cs_pin = (motor == 2u) ? M2_DRV_CS_Pin : M1_DRV_CS_Pin;
+    GPIO_TypeDef *en_port = (motor == 2u) ? M2_DRV_EN_GPIO_Port : M1_DRV_EN_GPIO_Port;
+    uint16_t en_pin = (motor == 2u) ? M2_DRV_EN_Pin : M1_DRV_EN_Pin;
+    GPIO_TypeDef *flt_port = (motor == 2u) ? M2_DRV_NFAULT_GPIO_Port : M1_DRV_NFAULT_GPIO_Port;
+    uint16_t flt_pin = (motor == 2u) ? M2_DRV_NFAULT_Pin : M1_DRV_NFAULT_Pin;
+    ADC_HandleTypeDef *adc_m = (motor == 2u) ? &hadc3 : &hadc1;
+    ADC_HandleTypeDef *adc_s = (motor == 2u) ? &hadc4 : &hadc2;
+    uint8_t idx = (motor == 2u) ? 1u : 0u;
+    float pp = (motor == 2u) ? FOC_M2_POLE_PAIRS : FOC_M1_POLE_PAIRS;
+    float edir = (motor == 2u) ? FOC_M2_ENC_DIR : FOC_M1_ENC_DIR;
+    uint16_t reg0, reg1, mode, enc = 0, prev_enc = 0;
+    int32_t unwrapped = 0;
     uint8_t est = 0;
     uint32_t start, elapsed, primask;
     float two_pi = 6.2831853f;
-    spin_axis = 1u;
+    spin_axis = idx;
+    foc_pos_mode = pos_mode;
     foc_result = 2;
     foc_active = 0;
     foc_id_ref = foc_iq_ref = 0.0f;
@@ -765,6 +788,8 @@ static void foc_m2_once(void)
     foc_id_filt = foc_iq_filt = foc_vd_out = foc_vq_out = 0.0f;
     foc_isr_cycles = 0;
     foc_start_e = foc_end_e = foc_zero_e = 0;
+    foc_pos_target = 0;
+    foc_pos_err = 0;
     {
         uint8_t k;
         for (k = 0; k < 3u; ++k)
@@ -776,47 +801,48 @@ static void foc_m2_once(void)
     spin_active = 1;
     read_injected_diagnostics();
     if (injected_result != 3u || spin_stop) goto foc_finish;
-    if (injected_values[2] < 1900u || injected_values[2] > 2200u ||
-        injected_values[3] < 1900u || injected_values[3] > 2200u)
+    if (injected_values[idx * 2u] < 1900u || injected_values[idx * 2u] > 2200u ||
+        injected_values[idx * 2u + 1u] < 1900u || injected_values[idx * 2u + 1u] > 2200u)
         goto foc_finish;
-    joint_safety_init(&safety_test[1]);
-    if (!joint_safety_arm(&safety_test[1], injected_values[2], injected_values[3],
+    joint_safety_init(&safety_test[idx]);
+    if (!joint_safety_arm(&safety_test[idx], injected_values[idx * 2u],
+                          injected_values[idx * 2u + 1u],
                           JOINT_TRIAL_CURRENT_COUNTS, 2u, HAL_GetTick()))
         goto foc_finish;
     safety_test_inject = 0;
-    safety_irq_count[1] = 0;
+    safety_irq_count[idx] = 0;
     safety_fault_seen = 0;
     safety_test_active = 1;
-    if (HAL_ADCEx_InjectedStart(&hadc4) != HAL_OK ||
-        HAL_ADCEx_InjectedStart_IT(&hadc3) != HAL_OK ||
-        HAL_TIM_Base_Start(&htim8) != HAL_OK ||
+    if (HAL_ADCEx_InjectedStart(adc_s) != HAL_OK ||
+        HAL_ADCEx_InjectedStart_IT(adc_m) != HAL_OK ||
+        (motor == 2u && HAL_TIM_Base_Start(&htim8) != HAL_OK) ||
         HAL_TIM_Base_Start(&htim1) != HAL_OK)
         goto foc_finish;
     start = HAL_GetTick();
-    while (safety_irq_count[1] < 128u && !safety_fault_seen && !spin_stop)
+    while (safety_irq_count[idx] < 128u && !safety_fault_seen && !spin_stop)
         if ((HAL_GetTick() - start) > 20u) goto foc_finish;
     if (safety_fault_seen || spin_stop) goto foc_finish;
     driver_diagnostic_active = 1;
-    HAL_GPIO_WritePin(M2_DRV_EN_GPIO_Port, M2_DRV_EN_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(en_port, en_pin, GPIO_PIN_SET);
     start = HAL_GetTick();
     while ((HAL_GetTick() - start) < JOINT_DRIVER_WAKE_MS)
         if (spin_stop || safety_fault_seen) goto foc_finish;
-    if (drv_read(M2_DRV_CS_GPIO_Port, M2_DRV_CS_Pin, 0, &reg0) != HAL_OK ||
-        drv_read(M2_DRV_CS_GPIO_Port, M2_DRV_CS_Pin, 1, &reg1) != HAL_OK ||
-        drv_read(M2_DRV_CS_GPIO_Port, M2_DRV_CS_Pin, 2, &mode) != HAL_OK ||
+    if (drv_read(cs_port, cs_pin, 0, &reg0) != HAL_OK ||
+        drv_read(cs_port, cs_pin, 1, &reg1) != HAL_OK ||
+        drv_read(cs_port, cs_pin, 2, &mode) != HAL_OK ||
         reg0 || reg1 || (mode & 0x60u))
         goto foc_finish;
     primask = __get_PRIMASK(); __disable_irq();
     fault_latched = 0;
     driver_diagnostic_active = 0;
     if (!spin_stop && !safety_fault_seen &&
-        HAL_GPIO_ReadPin(M2_DRV_NFAULT_GPIO_Port, M2_DRV_NFAULT_Pin) == GPIO_PIN_SET)
+        HAL_GPIO_ReadPin(flt_port, flt_pin) == GPIO_PIN_SET)
     {
-        TIM8->CCR1 = TIM8->CCR2 = TIM8->CCR3 = JOINT_PWM_PERIOD_TICKS / 2u;
-        TIM8->EGR = TIM_EGR_UG;
-        TIM8->CCER |= TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E |
-                      TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE;
-        TIM8->BDTR |= TIM_BDTR_MOE;
+        tim->Instance->CCR1 = tim->Instance->CCR2 = tim->Instance->CCR3 = JOINT_PWM_PERIOD_TICKS / 2u;
+        tim->Instance->EGR = TIM_EGR_UG;
+        tim->Instance->CCER |= TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E |
+                               TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE;
+        tim->Instance->BDTR |= TIM_BDTR_MOE;
         foc_result = 5;
     }
     __set_PRIMASK(primask);
@@ -825,47 +851,64 @@ static void foc_m2_once(void)
     {
         float du, dv, dw;
         (void)math_svpwm(0.030f, 0.0f, &du, &dv, &dw);
-        TIM8->CCR1 = (uint32_t)(du * JOINT_PWM_PERIOD_TICKS);
-        TIM8->CCR2 = (uint32_t)(dv * JOINT_PWM_PERIOD_TICKS);
-        TIM8->CCR3 = (uint32_t)(dw * JOINT_PWM_PERIOD_TICKS);
+        tim->Instance->CCR1 = (uint32_t)(du * JOINT_PWM_PERIOD_TICKS);
+        tim->Instance->CCR2 = (uint32_t)(dv * JOINT_PWM_PERIOD_TICKS);
+        tim->Instance->CCR3 = (uint32_t)(dw * JOINT_PWM_PERIOD_TICKS);
     }
     start = HAL_GetTick();
     while ((HAL_GetTick() - start) < 400u)
     {
         uint32_t tick = HAL_GetTick();
-        joint_safety_check_timeout(&safety_test[1], tick);
-        if (safety_test[1].state != JOINT_SAFE_READY || safety_fault_seen || fault_latched ||
-            HAL_GPIO_ReadPin(M2_DRV_NFAULT_GPIO_Port, M2_DRV_NFAULT_Pin) == GPIO_PIN_RESET)
+        joint_safety_check_timeout(&safety_test[idx], tick);
+        if (safety_test[idx].state != JOINT_SAFE_READY || safety_fault_seen || fault_latched ||
+            HAL_GPIO_ReadPin(flt_port, flt_pin) == GPIO_PIN_RESET)
         { foc_result = 3; goto foc_finish; }
         if (spin_stop) { foc_result = 4; goto foc_finish; }
     }
-    if (read_encoder(&hspi3, ENC2_CS_GPIO_Port, ENC2_CS_Pin, &enc, &est) != HAL_OK)
+    if (read_encoder(espi, ecs_port, ecs_pin, &enc, &est) != HAL_OK)
         goto foc_finish;
-    foc_zero_e = foc_start_e = enc;
+    foc_zero_e = foc_start_e = prev_enc = enc;
     foc_theta_e = 0.0f;
     foc_id_ref = 0.0f;
     foc_iq_ref = 0.0f;
+    foc_pos_target = 0;
     foc_active = 1;
-    /* Closed-loop Id=0, Iq step: 0..600ms=0A, 600..3000ms=+FOC_IQ_TARGET_A */
     start = HAL_GetTick();
     while ((elapsed = (HAL_GetTick() - start)) < FOC_DURATION_MS)
     {
         uint32_t tick = HAL_GetTick();
-        joint_safety_check_timeout(&safety_test[1], tick);
-        if (safety_test[1].state != JOINT_SAFE_READY || safety_fault_seen || fault_latched ||
-            HAL_GPIO_ReadPin(M2_DRV_NFAULT_GPIO_Port, M2_DRV_NFAULT_Pin) == GPIO_PIN_RESET)
+        joint_safety_check_timeout(&safety_test[idx], tick);
+        if (safety_test[idx].state != JOINT_SAFE_READY || safety_fault_seen || fault_latched ||
+            HAL_GPIO_ReadPin(flt_port, flt_pin) == GPIO_PIN_RESET)
         { foc_result = 3; goto foc_finish; }
         if (spin_stop) { foc_result = 4; goto foc_finish; }
-        if (read_encoder(&hspi3, ENC2_CS_GPIO_Port, ENC2_CS_Pin, &enc, &est) == HAL_OK)
+        if (read_encoder(espi, ecs_port, ecs_pin, &enc, &est) == HAL_OK)
         {
-            int32_t d = (int32_t)enc - (int32_t)foc_zero_e;
-            float th = FOC_M2_ENC_DIR * FOC_M2_POLE_PAIRS * ((float)d * two_pi / 16384.0f);
-            while (th >= two_pi) th -= two_pi;
-            while (th < 0.0f) th += two_pi;
-            foc_theta_e = th;
+            int32_t step = (int32_t)enc - (int32_t)prev_enc;
+            if (step > 8192) step -= 16384;
+            if (step < -8192) step += 16384;
+            unwrapped += step;
+            prev_enc = enc;
+            {
+                int32_t d = (int32_t)enc - (int32_t)foc_zero_e;
+                float th = edir * pp * ((float)d * two_pi / 16384.0f);
+                while (th >= two_pi) th -= two_pi;
+                while (th < 0.0f) th += two_pi;
+                foc_theta_e = th;
+            }
             foc_end_e = enc;
         }
-        foc_iq_ref = (elapsed < 600u) ? 0.0f : FOC_IQ_TARGET_A;
+        if (pos_mode)
+        {
+            foc_pos_target = (elapsed < 600u) ? 0 : (int32_t)(edir * 4096.0f); /* +90 deg */
+            foc_pos_err = foc_pos_target - unwrapped;
+            foc_iq_ref = math_limit(edir * FOC_POS_KP_A_PER_COUNT * (float)foc_pos_err,
+                                    FOC_IQ_POS_LIMIT_A, -FOC_IQ_POS_LIMIT_A);
+        }
+        else
+        {
+            foc_iq_ref = (elapsed < 600u) ? 0.0f : FOC_IQ_TARGET_A;
+        }
         if (elapsed >= 500u && foc_vq_snap[0] == 0.0f && foc_id_snap[0] == 0.0f)
         { foc_id_snap[0] = foc_id_filt; foc_iq_snap[0] = foc_iq_filt; foc_vq_snap[0] = foc_vq_out; }
         if (elapsed >= 1500u && foc_vq_snap[1] == 0.0f && foc_id_snap[1] == 0.0f)
@@ -878,15 +921,15 @@ foc_finish:
     stop_outputs();
     driver_diagnostic_active = 0;
     safety_test_active = 0;
-    TIM8->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E |
-                    TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE);
+    tim->Instance->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E |
+                             TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE);
     (void)HAL_TIM_Base_Stop(&htim1);
     (void)HAL_TIM_Base_Stop(&htim8);
-    (void)HAL_ADCEx_InjectedStop_IT(&hadc3);
-    (void)HAL_ADCEx_InjectedStop(&hadc4);
+    (void)HAL_ADCEx_InjectedStop_IT(adc_m);
+    (void)HAL_ADCEx_InjectedStop(adc_s);
     if (spin_stop) foc_result = 4;
     else if (safety_fault_seen || fault_latched) foc_result = 3;
-    joint_safety_disarm(&safety_test[1]);
+    joint_safety_disarm(&safety_test[idx]);
     spin_active = 0;
     request = 0;
 }
@@ -939,12 +982,21 @@ void JointBringup_OnUsbPacket(const uint8_t *data, uint32_t length)
         cal_mode = 1;
         request = (uint8_t)(data[3] == '1' ? 9u : 10u);
     }
-    else if (length >= 4u && data[0] == 'F' && data[1] == 'O' && data[2] == 'C' && data[3] == '2')
+    else if (length >= 4u && data[0] == 'F' && data[1] == 'O' && data[2] == 'C' &&
+             (data[3] == '1' || data[3] == '2'))
     {
         spin_stop = 0;
         foc_mode = 1;
         cal_mode = 0;
-        request = 11u;
+        request = (uint8_t)(data[3] == '1' ? 12u : 11u);
+    }
+    else if (length >= 4u && data[0] == 'P' && data[1] == 'O' && data[2] == 'S' &&
+             (data[3] == '1' || data[3] == '2'))
+    {
+        spin_stop = 0;
+        foc_mode = 1;
+        cal_mode = 0;
+        request = (uint8_t)(data[3] == '1' ? 14u : 13u);
     }
     else if (length >= 3u && data[0] == 'D' && data[1] == 'R' && data[2] == 'V')
         request = 4u;
@@ -1027,10 +1079,15 @@ void JointBringup_Poll(void)
         foc_mode = 0;
         cal_once((uint8_t)(next - 8u));
     }
-    if (next == 11u)
+    if (next == 11u || next == 12u)
     {
         request = 0;
-        foc_m2_once();
+        foc_once((uint8_t)(next == 11u ? 2u : 1u), 0u);
+    }
+    if (next == 13u || next == 14u)
+    {
+        request = 0;
+        foc_once((uint8_t)(next == 13u ? 2u : 1u), 1u);
     }
     if (next == 3u) { stop_outputs(); request = 0; }
     if ((HAL_GetTick() - last_report) < JOINT_DIAGNOSTIC_PERIOD_MS)
@@ -1070,9 +1127,10 @@ void JointBringup_Poll(void)
                      HAL_GPIO_ReadPin(M2_DRV_EN_GPIO_Port, M2_DRV_EN_Pin));
     if (foc_mode && foc_result)
         n = snprintf(report_line, sizeof(report_line),
-                     "FOC=M2 RES=%u FLT=%u CYC=%lu E=%u->%u D0=%.2f,%.2f,%.3f D1=%.2f,%.2f,%.3f D2=%.2f,%.2f,%.3f\r\n",
-                     foc_result, safety_test[1].fault, (unsigned long)foc_isr_cycles,
-                     foc_start_e, foc_end_e,
+                     "%s=M%u RES=%u FLT=%u CYC=%lu E=%u->%u ERR=%ld D0=%.2f,%.2f,%.3f D1=%.2f,%.2f,%.3f D2=%.2f,%.2f,%.3f\r\n",
+                     foc_pos_mode ? "POS" : "FOC", (unsigned)(spin_axis + 1u),
+                     foc_result, safety_test[spin_axis].fault, (unsigned long)foc_isr_cycles,
+                     foc_start_e, foc_end_e, (long)foc_pos_err,
                      foc_id_snap[0], foc_iq_snap[0], foc_vq_snap[0],
                      foc_id_snap[1], foc_iq_snap[1], foc_vq_snap[1],
                      foc_id_snap[2], foc_iq_snap[2], foc_vq_snap[2]);
