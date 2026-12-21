@@ -29,11 +29,12 @@ typedef struct
     uint32_t last_sample_ms, sample_timeout_ms;
 } joint_safety_t;
 
-void joint_safety_init(joint_safety_t *s);
-int joint_safety_arm(joint_safety_t *s, uint16_t offset_a, uint16_t offset_b,
+void joint_safety_init(volatile joint_safety_t *s);
+int joint_safety_arm(volatile joint_safety_t *s, uint16_t offset_a, uint16_t offset_b,
                      uint16_t max_delta_counts, uint32_t sample_timeout_ms, uint32_t now_ms);
-void joint_safety_sample(joint_safety_t *s, uint16_t a, uint16_t b, uint32_t now_ms);
-void joint_safety_check_timeout(joint_safety_t *s, uint32_t now_ms);
-void joint_safety_driver_fault(joint_safety_t *s);
-void joint_safety_disarm(joint_safety_t *s);
+void joint_safety_sample(volatile joint_safety_t *s, uint16_t a, uint16_t b, uint32_t now_ms);
+void joint_safety_check_timeout(volatile joint_safety_t *s, uint32_t now_ms);
+void joint_safety_driver_fault(volatile joint_safety_t *s);
+void joint_safety_adc_fault(volatile joint_safety_t *s);
+void joint_safety_disarm(volatile joint_safety_t *s);
 #endif

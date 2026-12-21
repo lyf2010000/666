@@ -21,7 +21,23 @@ static uint8_t adc_diag_result;
 static uint8_t injected_result;
 static uint16_t injected_values[4];
 static uint16_t injected_min[4], injected_max[4], injected_count[2];
-static joint_safety_t safety_test[2];
+static volatile joint_safety_t safety_test[2];
+static volatile uint8_t spin_active, spin_stop;
+static const volatile uint8_t power_stage_validated = JOINT_POWER_STAGE_VALIDATED;
+static uint8_t spin_result; /* 1=hardware lock, 2=precheck, 3=fault, 4=STOP, 5=completed, 6=axis blocked */
+static uint8_t spin_phase_sel; /* 0=all, 1=U, 2=V, 3=W */
+static uint8_t spin_axis; /* 0=M1, 1=M2 */
+static uint16_t spin_drv_regs[6];
+static uint8_t cal_mode, cal_result, cal_ok;
+static uint16_t cal_zero_raw, cal_end_raw;
+static int32_t cal_delta_counts;
+static volatile int16_t cal_min_da, cal_max_da, cal_min_db, cal_max_db;
+static volatile uint8_t cal_track_peak;
+static int16_t cal_align_da, cal_align_db;
+static uint8_t spin_stage; /* 1=inj, 2=arm, 3=irq_wait, 4=wake, 5=drv_chk, 6=moe_on, 7=run */
+static uint8_t spin_nfault_pin;
+static uint8_t spin_nfault_after_delay;
+static uint8_t spin_fault_flags; /* bit0=safety_fault, bit1=fault_latched, bit2=nfault_low_poll, bit3=timeout */
 static volatile uint8_t safety_test_active, safety_test_inject, safety_fault_seen;
 static volatile uint32_t safety_irq_count[2];
 static uint8_t safety_test_result;
@@ -94,8 +110,8 @@ static void stop_outputs(void)
     TIM8->BDTR &= ~TIM_BDTR_MOE;
 }
 
-/* Locked-output diagnostic only. A synthetic overcurrent value is used to
- * exercise the same callback and stop path; no gate driver is enabled. */
+/* Shared sampling path: synthetic overcurrent is enabled only by SFT/SF2.
+ * The motor candidate uses measured samples without substitution. */
 void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
 {
     uint8_t idx;
@@ -106,6 +122,7 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
     {
         if (!(ADC2->ISR & ADC_ISR_JEOS))
         {
+            joint_safety_adc_fault(&safety_test[adc->Instance == ADC1 ? 0 : 1]);
             safety_fault_seen = 1;
             stop_outputs();
             return;
@@ -119,6 +136,7 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
     {
         if (!(ADC4->ISR & ADC_ISR_JEOS))
         {
+            joint_safety_adc_fault(&safety_test[adc->Instance == ADC1 ? 0 : 1]);
             safety_fault_seen = 1;
             stop_outputs();
             return;
@@ -135,6 +153,15 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
     {
         a = (uint16_t)(safety_test[idx].offset_a + safety_test[idx].max_delta_counts + 1u);
         safety_test_inject = 0;
+    }
+    if (cal_track_peak && idx == spin_axis)
+    {
+        int16_t da = (int16_t)((int32_t)a - (int32_t)safety_test[idx].offset_a);
+        int16_t db = (int16_t)((int32_t)b - (int32_t)safety_test[idx].offset_b);
+        if (da < cal_min_da) cal_min_da = da;
+        if (da > cal_max_da) cal_max_da = da;
+        if (db < cal_min_db) cal_min_db = db;
+        if (db > cal_max_db) cal_max_db = db;
     }
     joint_safety_sample(&safety_test[idx], a, b, HAL_GetTick());
     if (safety_test[idx].state == JOINT_SAFE_FAULT)
@@ -351,71 +378,330 @@ static HAL_StatusTypeDef read_encoder(SPI_HandleTypeDef *spi, GPIO_TypeDef *port
     return result;
 }
 
+/* Single M1 bench candidate. Hardware validation gate defaults to locked.
+ * No automatic retry: each run requires a new GO1 command. */
 static void spin_once(uint8_t motor)
 {
-#if JOINT_ALLOW_OPEN_LOOP_TEST
-    TIM_HandleTypeDef *tim = motor == 1u ? &htim1 : &htim8;
-    GPIO_TypeDef *en_port = motor == 1u ? M1_DRV_EN_GPIO_Port : M2_DRV_EN_GPIO_Port;
-    uint16_t en_pin = motor == 1u ? M1_DRV_EN_Pin : M2_DRV_EN_Pin;
-    GPIO_TypeDef *fault_port = motor == 1u ? M1_DRV_NFAULT_GPIO_Port : M2_DRV_NFAULT_GPIO_Port;
-    uint16_t fault_pin = motor == 1u ? M1_DRV_NFAULT_Pin : M2_DRV_NFAULT_Pin;
-    uint32_t start;
-    SguanQ angle = 0.0f;
-    const SguanQ hz = motor == 1u ? JOINT_M1_ELECTRICAL_HZ : JOINT_M2_ELECTRICAL_HZ;
-    const SguanQ direction = motor == 1u ? JOINT_M1_DIRECTION : JOINT_M2_DIRECTION;
-    const SguanQ step = 6.2831853f * hz * direction * 0.001f;
-    const SguanQ amplitude = motor == 1u ? JOINT_M1_MODULATION : JOINT_M2_MODULATION;
-    if (amplitude <= 0.0f || amplitude > JOINT_MAX_MODULATION || hz <= 0.0f ||
-        JOINT_TEST_DURATION_MS > JOINT_MAX_DURATION_MS)
-        return;
+    uint32_t start, now, primask;
+    float angle = 0.0f;
+    uint16_t reg0, reg1, mode;
+    TIM_HandleTypeDef *tim = (motor == 2u) ? &htim8 : &htim1;
+    GPIO_TypeDef *cs_port = (motor == 2u) ? M2_DRV_CS_GPIO_Port : M1_DRV_CS_GPIO_Port;
+    uint16_t cs_pin = (motor == 2u) ? M2_DRV_CS_Pin : M1_DRV_CS_Pin;
+    GPIO_TypeDef *en_port = (motor == 2u) ? M2_DRV_EN_GPIO_Port : M1_DRV_EN_GPIO_Port;
+    uint16_t en_pin = (motor == 2u) ? M2_DRV_EN_Pin : M1_DRV_EN_Pin;
+    GPIO_TypeDef *flt_port = (motor == 2u) ? M2_DRV_NFAULT_GPIO_Port : M1_DRV_NFAULT_GPIO_Port;
+    uint16_t flt_pin = (motor == 2u) ? M2_DRV_NFAULT_Pin : M1_DRV_NFAULT_Pin;
+    ADC_HandleTypeDef *adc_m = (motor == 2u) ? &hadc3 : &hadc1;
+    ADC_HandleTypeDef *adc_s = (motor == 2u) ? &hadc4 : &hadc2;
+    uint8_t idx = (motor == 2u) ? 1u : 0u;
+    uint16_t off_a, off_b, min_a, max_a, min_b, max_b;
+    float hz = (motor == 2u) ? JOINT_M2_ELECTRICAL_HZ : JOINT_M1_ELECTRICAL_HZ;
+    float dir = (motor == 2u) ? JOINT_M2_DIRECTION : JOINT_M1_DIRECTION;
+    float mod = (motor == 2u) ? JOINT_M2_MODULATION : JOINT_M1_MODULATION;
+    spin_axis = idx;
+    spin_result = 2;
+    for (reg0 = 0; reg0 < 6u; ++reg0) spin_drv_regs[reg0] = 0;
+    spin_stage = 0;
+    spin_nfault_pin = 1;
+    spin_nfault_after_delay = 1;
+    spin_fault_flags = 0;
     stop_outputs();
-    fault_latched = 0;
-    __HAL_TIM_SET_COMPARE(tim, TIM_CHANNEL_1, JOINT_PWM_PERIOD_TICKS / 2u);
-    __HAL_TIM_SET_COMPARE(tim, TIM_CHANNEL_2, JOINT_PWM_PERIOD_TICKS / 2u);
-    __HAL_TIM_SET_COMPARE(tim, TIM_CHANNEL_3, JOINT_PWM_PERIOD_TICKS / 2u);
-    if (HAL_TIM_Base_Start(&htim1) != HAL_OK || HAL_TIM_PWM_Start(tim, TIM_CHANNEL_1) != HAL_OK ||
-        HAL_TIM_PWM_Start(tim, TIM_CHANNEL_2) != HAL_OK ||
-        HAL_TIM_PWM_Start(tim, TIM_CHANNEL_3) != HAL_OK ||
-        HAL_TIMEx_PWMN_Start(tim, TIM_CHANNEL_1) != HAL_OK ||
-        HAL_TIMEx_PWMN_Start(tim, TIM_CHANNEL_2) != HAL_OK ||
-        HAL_TIMEx_PWMN_Start(tim, TIM_CHANNEL_3) != HAL_OK)
-        goto finish;
-    HAL_GPIO_WritePin(en_port, en_pin, GPIO_PIN_SET);
-    HAL_Delay(JOINT_DRIVER_WAKE_MS);
-    if (fault_latched || HAL_GPIO_ReadPin(fault_port, fault_pin) == GPIO_PIN_RESET)
-        goto finish;
+    if (motor != 1u && motor != 2u) { spin_result = 6; return; }
+    if (!power_stage_validated) { spin_result = 1; return; }
+    if (adc_diag_result || fault_latched || JOINT_TEST_DURATION_MS > JOINT_MAX_DURATION_MS ||
+        mod <= 0.0f || mod > JOINT_MAX_MODULATION ||
+        hz <= 0.0f || tim->Instance->ARR != JOINT_PWM_PERIOD_TICKS)
+        return;
+    spin_active = 1;
+    spin_stage = 1;
+    read_injected_diagnostics();
+    if (injected_result != 3u || spin_stop) goto finish;
+    off_a = injected_values[idx * 2u];
+    off_b = injected_values[idx * 2u + 1u];
+    min_a = injected_min[idx * 2u]; max_a = injected_max[idx * 2u];
+    min_b = injected_min[idx * 2u + 1u]; max_b = injected_max[idx * 2u + 1u];
+    if (off_a < 1900u || off_a > 2200u || off_b < 1900u || off_b > 2200u ||
+        max_a - min_a > 40u || max_b - min_b > 40u) goto finish;
+    spin_stage = 2;
+    joint_safety_init(&safety_test[idx]);
+    if (!joint_safety_arm(&safety_test[idx], off_a, off_b,
+                          JOINT_TRIAL_CURRENT_COUNTS, 2u, HAL_GetTick())) goto finish;
+    safety_test_inject = 0;
+    safety_irq_count[idx] = 0;
+    safety_fault_seen = 0;
+    safety_test_active = 1;
+    spin_stage = 3;
+    if (HAL_ADCEx_InjectedStart(adc_s) != HAL_OK ||
+        HAL_ADCEx_InjectedStart_IT(adc_m) != HAL_OK ||
+        (motor == 2u && HAL_TIM_Base_Start(&htim8) != HAL_OK) ||
+        HAL_TIM_Base_Start(&htim1) != HAL_OK) goto finish;
     start = HAL_GetTick();
-    while ((HAL_GetTick() - start) < JOINT_TEST_DURATION_MS && request != 3u)
+    while (safety_irq_count[idx] < 128u && !safety_fault_seen && !spin_stop)
+        if ((HAL_GetTick() - start) > 20u) goto finish;
+    if (safety_fault_seen || spin_stop) goto finish;
+    /* Wake with MOE cleared. Ignore only wake-edge latch, then require healthy
+     * live nFAULT and fault registers before permitting PWM. */
+    spin_stage = 4;
+    driver_diagnostic_active = 1;
+    HAL_GPIO_WritePin(en_port, en_pin, GPIO_PIN_SET);
+    start = HAL_GetTick();
+    while ((HAL_GetTick() - start) < JOINT_DRIVER_WAKE_MS)
+        if (spin_stop || safety_fault_seen) goto finish;
+    spin_stage = 5;
+    if (drv_read(cs_port, cs_pin, 0, &reg0) != HAL_OK ||
+        drv_read(cs_port, cs_pin, 1, &reg1) != HAL_OK ||
+        drv_read(cs_port, cs_pin, 2, &mode) != HAL_OK)
+        goto finish;
+    spin_drv_regs[0] = reg0;
+    spin_drv_regs[1] = reg1;
+    spin_drv_regs[2] = mode;
+    if (reg0 || reg1 || (mode & 0x60u)) goto finish; /* require 6-PWM mode */
+    spin_stage = 6;
+    primask = __get_PRIMASK(); __disable_irq();
+    fault_latched = 0;
+    driver_diagnostic_active = 0;
+    if (!spin_stop && !safety_fault_seen &&
+        HAL_GPIO_ReadPin(flt_port, flt_pin) == GPIO_PIN_SET)
     {
-        SguanQ sine, cosine, du, dv, dw;
-        if (fault_latched || HAL_GPIO_ReadPin(fault_port, fault_pin) == GPIO_PIN_RESET)
+        uint32_t ccer_mask = (TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E |
+                              TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE);
+        if (spin_phase_sel == 1u) ccer_mask = TIM_CCER_CC1E | TIM_CCER_CC1NE;
+        else if (spin_phase_sel == 2u) ccer_mask = TIM_CCER_CC2E | TIM_CCER_CC2NE;
+        else if (spin_phase_sel == 3u) ccer_mask = TIM_CCER_CC3E | TIM_CCER_CC3NE;
+        tim->Instance->CCR1 = tim->Instance->CCR2 = tim->Instance->CCR3 = JOINT_PWM_PERIOD_TICKS / 2u;
+        tim->Instance->EGR = TIM_EGR_UG;
+        tim->Instance->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E |
+                                 TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE);
+        tim->Instance->CCER |= ccer_mask;
+        tim->Instance->BDTR |= TIM_BDTR_MOE;
+        spin_result = 5;
+    }
+    __set_PRIMASK(primask);
+    if (spin_result != 5u) goto finish;
+    spin_stage = 7;
+    start = now = HAL_GetTick();
+    while ((HAL_GetTick() - start) < (spin_phase_sel ? 20u : JOINT_TEST_DURATION_MS))
+    {
+        uint32_t tick = HAL_GetTick();
+        float sn, cs, du, dv, dw;
+        joint_safety_check_timeout(&safety_test[idx], tick);
+        if (safety_test[idx].state != JOINT_SAFE_READY || safety_fault_seen || fault_latched ||
+            HAL_GPIO_ReadPin(flt_port, flt_pin) == GPIO_PIN_RESET)
+        {
+            if (safety_fault_seen) spin_fault_flags |= 1u;
+            if (fault_latched) spin_fault_flags |= 2u;
+            if (HAL_GPIO_ReadPin(flt_port, flt_pin) == GPIO_PIN_RESET) spin_fault_flags |= 4u;
+            if (safety_test[idx].fault == JOINT_FAULT_TIMEOUT) spin_fault_flags |= 8u;
+            spin_result = 3;
             break;
-        math_sin_cos(angle, &sine, &cosine);
-        (void)math_svpwm(-amplitude * sine, amplitude * cosine, &du, &dv, &dw);
-        if (du < 0.0f || du > 1.0f || dv < 0.0f || dv > 1.0f || dw < 0.0f || dw > 1.0f)
-            break;
-        __HAL_TIM_SET_COMPARE(tim, TIM_CHANNEL_1, (uint32_t)(du * JOINT_PWM_PERIOD_TICKS));
-        __HAL_TIM_SET_COMPARE(tim, TIM_CHANNEL_2, (uint32_t)(dv * JOINT_PWM_PERIOD_TICKS));
-        __HAL_TIM_SET_COMPARE(tim, TIM_CHANNEL_3, (uint32_t)(dw * JOINT_PWM_PERIOD_TICKS));
-        angle += step;
-        if (angle >= 6.2831853f)
-            angle -= 6.2831853f;
-        if (angle < 0.0f)
-            angle += 6.2831853f;
-        HAL_Delay(1);
+        }
+        if (spin_stop) { spin_result = 4; break; }
+        if (spin_phase_sel || tick == now) continue;
+        angle += 6.2831853f * hz * dir * (float)(tick - now) * 0.001f;
+        now = tick;
+        if (angle >= 6.2831853f) angle -= 6.2831853f;
+        if (angle < 0.0f) angle += 6.2831853f;
+        math_sin_cos(angle, &sn, &cs);
+        (void)math_svpwm(-mod * sn, mod * cs, &du, &dv, &dw);
+        if (!(du >= 0.0f && du <= 1.0f && dv >= 0.0f && dv <= 1.0f && dw >= 0.0f && dw <= 1.0f))
+        { spin_result = 3; break; }
+        tim->Instance->CCR1 = (uint32_t)(du * JOINT_PWM_PERIOD_TICKS);
+        tim->Instance->CCR2 = (uint32_t)(dv * JOINT_PWM_PERIOD_TICKS);
+        tim->Instance->CCR3 = (uint32_t)(dw * JOINT_PWM_PERIOD_TICKS);
     }
 finish:
+    TIM1->BDTR &= ~TIM_BDTR_MOE;
+    TIM8->BDTR &= ~TIM_BDTR_MOE;
+    spin_nfault_pin = (uint8_t)HAL_GPIO_ReadPin(flt_port, flt_pin);
+    if (spin_stage >= 5u && HAL_GPIO_ReadPin(en_port, en_pin) == GPIO_PIN_SET)
+    {
+        uint8_t r;
+        for (r = 0; r < 6u; ++r)
+            (void)drv_read(cs_port, cs_pin, r, &spin_drv_regs[r]);
+        HAL_Delay(2);
+        spin_nfault_after_delay = (uint8_t)HAL_GPIO_ReadPin(flt_port, flt_pin);
+    }
     stop_outputs();
-    (void)HAL_TIMEx_PWMN_Stop(tim, TIM_CHANNEL_1);
-    (void)HAL_TIMEx_PWMN_Stop(tim, TIM_CHANNEL_2);
-    (void)HAL_TIMEx_PWMN_Stop(tim, TIM_CHANNEL_3);
-    (void)HAL_TIM_PWM_Stop(tim, TIM_CHANNEL_1);
-    (void)HAL_TIM_PWM_Stop(tim, TIM_CHANNEL_2);
-    (void)HAL_TIM_PWM_Stop(tim, TIM_CHANNEL_3);
+    if (fault_latched) joint_safety_driver_fault(&safety_test[idx]);
+    driver_diagnostic_active = 0;
+    safety_test_active = 0;
+    tim->Instance->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E |
+                             TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE);
     (void)HAL_TIM_Base_Stop(&htim1);
-#else
-    (void)motor;
-#endif
+    (void)HAL_TIM_Base_Stop(&htim8);
+    (void)HAL_ADCEx_InjectedStop_IT(adc_m);
+    (void)HAL_ADCEx_InjectedStop(adc_s);
+    if (spin_stop) spin_result = 4;
+    else if (safety_fault_seen || fault_latched) spin_result = 3;
+    joint_safety_disarm(&safety_test[idx]);
+    spin_active = 0;
+    request = 0;
+}
+
+static void cal_once(uint8_t motor)
+{
+    TIM_HandleTypeDef *tim = (motor == 2u) ? &htim8 : &htim1;
+    SPI_HandleTypeDef *espi = (motor == 2u) ? &hspi3 : &hspi1;
+    GPIO_TypeDef *ecs_port = (motor == 2u) ? ENC2_CS_GPIO_Port : ENC1_CS_GPIO_Port;
+    uint16_t ecs_pin = (motor == 2u) ? ENC2_CS_Pin : ENC1_CS_Pin;
+    GPIO_TypeDef *cs_port = (motor == 2u) ? M2_DRV_CS_GPIO_Port : M1_DRV_CS_GPIO_Port;
+    uint16_t cs_pin = (motor == 2u) ? M2_DRV_CS_Pin : M1_DRV_CS_Pin;
+    GPIO_TypeDef *en_port = (motor == 2u) ? M2_DRV_EN_GPIO_Port : M1_DRV_EN_GPIO_Port;
+    uint16_t en_pin = (motor == 2u) ? M2_DRV_EN_Pin : M1_DRV_EN_Pin;
+    GPIO_TypeDef *flt_port = (motor == 2u) ? M2_DRV_NFAULT_GPIO_Port : M1_DRV_NFAULT_GPIO_Port;
+    uint16_t flt_pin = (motor == 2u) ? M2_DRV_NFAULT_Pin : M1_DRV_NFAULT_Pin;
+    ADC_HandleTypeDef *adc_m = (motor == 2u) ? &hadc3 : &hadc1;
+    ADC_HandleTypeDef *adc_s = (motor == 2u) ? &hadc4 : &hadc2;
+    uint8_t idx = (motor == 2u) ? 1u : 0u;
+    float mod = (motor == 2u) ? JOINT_M2_MODULATION : JOINT_M1_MODULATION;
+    uint16_t reg0, reg1, mode, prev_e = 0, cur_e = 0;
+    uint8_t est = 0;
+    uint32_t start, now, last_enc, primask;
+    float angle = 0.0f;
+    const float target_angle = 4.0f * 6.2831853f; /* 4 electrical revs */
+    const float cal_hz = 2.0f;
+    spin_axis = idx;
+    cal_result = 2;
+    cal_ok = 0;
+    cal_zero_raw = cal_end_raw = 0;
+    cal_delta_counts = 0;
+    cal_align_da = cal_align_db = 0;
+    cal_min_da = cal_min_db = 32767;
+    cal_max_da = cal_max_db = -32768;
+    cal_track_peak = 0;
+    stop_outputs();
+    if (!power_stage_validated) { cal_result = 1; return; }
+    if (adc_diag_result || fault_latched || mod <= 0.0f || mod > JOINT_MAX_MODULATION) return;
+    spin_active = 1;
+    read_injected_diagnostics();
+    if (injected_result != 3u || spin_stop) goto cal_finish;
+    if (injected_values[idx * 2u] < 1900u || injected_values[idx * 2u] > 2200u ||
+        injected_values[idx * 2u + 1u] < 1900u || injected_values[idx * 2u + 1u] > 2200u)
+        goto cal_finish;
+    joint_safety_init(&safety_test[idx]);
+    if (!joint_safety_arm(&safety_test[idx], injected_values[idx * 2u],
+                          injected_values[idx * 2u + 1u],
+                          JOINT_TRIAL_CURRENT_COUNTS, 2u, HAL_GetTick()))
+        goto cal_finish;
+    safety_test_inject = 0;
+    safety_irq_count[idx] = 0;
+    safety_fault_seen = 0;
+    safety_test_active = 1;
+    if (HAL_ADCEx_InjectedStart(adc_s) != HAL_OK ||
+        HAL_ADCEx_InjectedStart_IT(adc_m) != HAL_OK ||
+        (motor == 2u && HAL_TIM_Base_Start(&htim8) != HAL_OK) ||
+        HAL_TIM_Base_Start(&htim1) != HAL_OK)
+        goto cal_finish;
+    start = HAL_GetTick();
+    while (safety_irq_count[idx] < 128u && !safety_fault_seen && !spin_stop)
+        if ((HAL_GetTick() - start) > 20u) goto cal_finish;
+    if (safety_fault_seen || spin_stop) goto cal_finish;
+    driver_diagnostic_active = 1;
+    HAL_GPIO_WritePin(en_port, en_pin, GPIO_PIN_SET);
+    start = HAL_GetTick();
+    while ((HAL_GetTick() - start) < JOINT_DRIVER_WAKE_MS)
+        if (spin_stop || safety_fault_seen) goto cal_finish;
+    if (drv_read(cs_port, cs_pin, 0, &reg0) != HAL_OK ||
+        drv_read(cs_port, cs_pin, 1, &reg1) != HAL_OK ||
+        drv_read(cs_port, cs_pin, 2, &mode) != HAL_OK ||
+        reg0 || reg1 || (mode & 0x60u))
+        goto cal_finish;
+    primask = __get_PRIMASK(); __disable_irq();
+    fault_latched = 0;
+    driver_diagnostic_active = 0;
+    if (!spin_stop && !safety_fault_seen && HAL_GPIO_ReadPin(flt_port, flt_pin) == GPIO_PIN_SET)
+    {
+        tim->Instance->CCR1 = tim->Instance->CCR2 = tim->Instance->CCR3 = JOINT_PWM_PERIOD_TICKS / 2u;
+        tim->Instance->EGR = TIM_EGR_UG;
+        tim->Instance->CCER |= TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E |
+                               TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE;
+        tim->Instance->BDTR |= TIM_BDTR_MOE;
+        cal_result = 5;
+    }
+    __set_PRIMASK(primask);
+    if (cal_result != 5u) goto cal_finish;
+    /* Phase 1: align at electrical angle 0 (Vd = +mod, Vq = 0) for 400ms */
+    {
+        float du, dv, dw;
+        (void)math_svpwm(mod, 0.0f, &du, &dv, &dw);
+        tim->Instance->CCR1 = (uint32_t)(du * JOINT_PWM_PERIOD_TICKS);
+        tim->Instance->CCR2 = (uint32_t)(dv * JOINT_PWM_PERIOD_TICKS);
+        tim->Instance->CCR3 = (uint32_t)(dw * JOINT_PWM_PERIOD_TICKS);
+    }
+    start = HAL_GetTick();
+    while ((HAL_GetTick() - start) < 400u)
+    {
+        uint32_t tick = HAL_GetTick();
+        joint_safety_check_timeout(&safety_test[idx], tick);
+        if (safety_test[idx].state != JOINT_SAFE_READY || safety_fault_seen || fault_latched ||
+            HAL_GPIO_ReadPin(flt_port, flt_pin) == GPIO_PIN_RESET)
+        { cal_result = 3; goto cal_finish; }
+        if (spin_stop) { cal_result = 4; goto cal_finish; }
+    }
+    cal_align_da = (int16_t)((int32_t)(motor == 2u ? ADC3->JDR1 : ADC1->JDR1) - (int32_t)safety_test[idx].offset_a);
+    cal_align_db = (int16_t)((int32_t)(motor == 2u ? ADC4->JDR1 : ADC2->JDR1) - (int32_t)safety_test[idx].offset_b);
+    if (read_encoder(espi, ecs_port, ecs_pin, &prev_e, &est) != HAL_OK)
+        goto cal_finish;
+    cal_zero_raw = prev_e;
+    cal_track_peak = 1;
+    /* Phase 2: sweep 4 full electrical revolutions at 2 Hz */
+    start = now = last_enc = HAL_GetTick();
+    while (angle < target_angle && (HAL_GetTick() - start) < 3500u)
+    {
+        uint32_t tick = HAL_GetTick();
+        float sn, cs, du, dv, dw;
+        joint_safety_check_timeout(&safety_test[idx], tick);
+        if (safety_test[idx].state != JOINT_SAFE_READY || safety_fault_seen || fault_latched ||
+            HAL_GPIO_ReadPin(flt_port, flt_pin) == GPIO_PIN_RESET)
+        { cal_result = 3; goto cal_finish; }
+        if (spin_stop) { cal_result = 4; goto cal_finish; }
+        if (tick == now) continue;
+        angle += 6.2831853f * cal_hz * (float)(tick - now) * 0.001f;
+        now = tick;
+        if (angle > target_angle) angle = target_angle;
+        math_sin_cos(angle, &sn, &cs);
+        (void)math_svpwm(mod * cs, mod * sn, &du, &dv, &dw);
+        tim->Instance->CCR1 = (uint32_t)(du * JOINT_PWM_PERIOD_TICKS);
+        tim->Instance->CCR2 = (uint32_t)(dv * JOINT_PWM_PERIOD_TICKS);
+        tim->Instance->CCR3 = (uint32_t)(dw * JOINT_PWM_PERIOD_TICKS);
+        if ((tick - last_enc) >= 5u)
+        {
+            last_enc = tick;
+            if (read_encoder(espi, ecs_port, ecs_pin, &cur_e, &est) == HAL_OK)
+            {
+                int32_t d = (int32_t)cur_e - (int32_t)prev_e;
+                if (d > 8192) d -= 16384;
+                if (d < -8192) d += 16384;
+                cal_delta_counts += d;
+                prev_e = cur_e;
+            }
+        }
+    }
+    if (read_encoder(espi, ecs_port, ecs_pin, &cur_e, &est) == HAL_OK)
+    {
+        int32_t d = (int32_t)cur_e - (int32_t)prev_e;
+        if (d > 8192) d -= 16384;
+        if (d < -8192) d += 16384;
+        cal_delta_counts += d;
+        cal_end_raw = cur_e;
+        cal_ok = 1;
+    }
+cal_finish:
+    cal_track_peak = 0;
+    stop_outputs();
+    driver_diagnostic_active = 0;
+    safety_test_active = 0;
+    tim->Instance->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E |
+                             TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE);
+    (void)HAL_TIM_Base_Stop(&htim1);
+    (void)HAL_TIM_Base_Stop(&htim8);
+    (void)HAL_ADCEx_InjectedStop_IT(adc_m);
+    (void)HAL_ADCEx_InjectedStop(adc_s);
+    if (spin_stop) cal_result = 4;
+    else if (safety_fault_seen || fault_latched) cal_result = 3;
+    joint_safety_disarm(&safety_test[idx]);
+    spin_active = 0;
     request = 0;
 }
 
@@ -440,9 +726,33 @@ void JointBringup_Init(void)
 void JointBringup_OnUsbPacket(const uint8_t *data, uint32_t length)
 {
     if (length >= 4u && data[0] == 'S' && data[1] == 'T' && data[2] == 'O' && data[3] == 'P')
+    {
+        spin_stop = 1;
+        stop_outputs();
         request = 3u;
+    }
+    else if (spin_active || request == 3u)
+        return;
     else if (length >= 3u && data[0] == 'G' && data[1] == 'O' && (data[2] == '1' || data[2] == '2'))
+    {
+        spin_stop = 0;
+        spin_phase_sel = 0;
         request = (uint8_t)(data[2] - '0');
+    }
+    else if (length >= 3u && data[0] == 'P' && (data[1] == 'U' || data[1] == 'V' || data[1] == 'W') &&
+             (data[2] == '1' || data[2] == '2'))
+    {
+        spin_stop = 0;
+        spin_phase_sel = (uint8_t)(data[1] == 'U' ? 1u : (data[1] == 'V' ? 2u : 3u));
+        request = (uint8_t)(data[2] - '0');
+    }
+    else if (length >= 4u && data[0] == 'C' && data[1] == 'A' && data[2] == 'L' &&
+             (data[3] == '1' || data[3] == '2'))
+    {
+        spin_stop = 0;
+        cal_mode = 1;
+        request = (uint8_t)(data[3] == '1' ? 9u : 10u);
+    }
     else if (length >= 3u && data[0] == 'D' && data[1] == 'R' && data[2] == 'V')
         request = 4u;
     else if (length >= 3u && data[0] == 'A' && data[1] == 'D' && data[2] == 'C')
@@ -462,6 +772,17 @@ void JointBringup_OnFault(uint16_t pin)
         fault_latched = 1u;
         if (!driver_diagnostic_active)
             stop_outputs();
+    }
+}
+
+void HAL_ADC_ErrorCallback(ADC_HandleTypeDef *adc)
+{
+    uint8_t idx = (adc != NULL && (adc->Instance == ADC3 || adc->Instance == ADC4)) ? 1u : 0u;
+    if (safety_test_active)
+    {
+        joint_safety_adc_fault(&safety_test[idx]);
+        safety_fault_seen = 1;
+        stop_outputs();
     }
 }
 
@@ -504,8 +825,15 @@ void JointBringup_Poll(void)
     if (next == 1u || next == 2u)
     {
         request = 0;
+        cal_mode = 0;
         spin_once(next);
     }
+    if (next == 9u || next == 10u)
+    {
+        request = 0;
+        cal_once((uint8_t)(next - 8u));
+    }
+    if (next == 3u) { stop_outputs(); request = 0; }
     if ((HAL_GetTick() - last_report) < JOINT_DIAGNOSTIC_PERIOD_MS)
         return;
     last_report = HAL_GetTick();
@@ -539,6 +867,26 @@ void JointBringup_Poll(void)
                      safety_test_result, (unsigned long)safety_irq_count[0],
                      (unsigned long)safety_irq_count[1], safety_test[0].fault, safety_test[1].fault,
                      (TIM1->BDTR & TIM_BDTR_MOE) ? 1u : 0u, (TIM8->BDTR & TIM_BDTR_MOE) ? 1u : 0u,
+                     HAL_GPIO_ReadPin(M1_DRV_EN_GPIO_Port, M1_DRV_EN_Pin),
+                     HAL_GPIO_ReadPin(M2_DRV_EN_GPIO_Port, M2_DRV_EN_Pin));
+    if (cal_mode && cal_result)
+        n = snprintf(report_line, sizeof(report_line),
+                     "CAL=M%u RES=%u OK=%u FLT=%u ZERO=%u END=%u DELTA=%ld ALN=%d,%d IA=%d,%d IB=%d,%d\r\n",
+                     (unsigned)(spin_axis + 1u), cal_result, cal_ok,
+                     safety_test[spin_axis].fault, cal_zero_raw, cal_end_raw,
+                     (long)cal_delta_counts, cal_align_da, cal_align_db,
+                     cal_min_da, cal_max_da, cal_min_db, cal_max_db);
+    else if (spin_result)
+        n = snprintf(report_line, sizeof(report_line),
+                     "M%u PH=%u SPIN=%u FLT=%u FLG=%X STG=%u NF=%u,%u R=%03X,%03X,%03X,%03X,%03X,%03X IRQ=%lu MOE=%u,%u EN=%u,%u\r\n",
+                     (unsigned)(spin_axis + 1u), spin_phase_sel, spin_result, safety_test[spin_axis].fault,
+                     spin_fault_flags, spin_stage,
+                     spin_nfault_pin, spin_nfault_after_delay,
+                     spin_drv_regs[0], spin_drv_regs[1], spin_drv_regs[2],
+                     spin_drv_regs[3], spin_drv_regs[4], spin_drv_regs[5],
+                     (unsigned long)safety_irq_count[spin_axis],
+                     (TIM1->BDTR & TIM_BDTR_MOE) ? 1u : 0u,
+                     (TIM8->BDTR & TIM_BDTR_MOE) ? 1u : 0u,
                      HAL_GPIO_ReadPin(M1_DRV_EN_GPIO_Port, M1_DRV_EN_Pin),
                      HAL_GPIO_ReadPin(M2_DRV_EN_GPIO_Port, M2_DRV_EN_Pin));
     if (n > 0 && n < (int)sizeof(report_line))

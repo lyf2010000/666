@@ -1,6 +1,6 @@
 #include "joint_safety.h"
 
-static void fault(joint_safety_t *s, joint_fault_t reason)
+static void fault(volatile joint_safety_t *s, joint_fault_t reason)
 {
     if (s->state != JOINT_SAFE_FAULT)
     {
@@ -9,7 +9,7 @@ static void fault(joint_safety_t *s, joint_fault_t reason)
     }
 }
 
-void joint_safety_init(joint_safety_t *s)
+void joint_safety_init(volatile joint_safety_t *s)
 {
     s->state = JOINT_SAFE_DISABLED;
     s->fault = JOINT_FAULT_NONE;
@@ -17,7 +17,7 @@ void joint_safety_init(joint_safety_t *s)
     s->last_sample_ms = s->sample_timeout_ms = 0;
 }
 
-int joint_safety_arm(joint_safety_t *s, uint16_t a, uint16_t b, uint16_t limit, uint32_t timeout,
+int joint_safety_arm(volatile joint_safety_t *s, uint16_t a, uint16_t b, uint16_t limit, uint32_t timeout,
                      uint32_t now)
 {
     if (s->state != JOINT_SAFE_DISABLED || s->fault != JOINT_FAULT_NONE)
@@ -38,7 +38,7 @@ int joint_safety_arm(joint_safety_t *s, uint16_t a, uint16_t b, uint16_t limit, 
     return 1;
 }
 
-void joint_safety_sample(joint_safety_t *s, uint16_t a, uint16_t b, uint32_t now)
+void joint_safety_sample(volatile joint_safety_t *s, uint16_t a, uint16_t b, uint32_t now)
 {
     int32_t da, db, dc;
     if (s->state != JOINT_SAFE_READY)
@@ -66,18 +66,23 @@ void joint_safety_sample(joint_safety_t *s, uint16_t a, uint16_t b, uint32_t now
     s->last_sample_ms = now;
 }
 
-void joint_safety_check_timeout(joint_safety_t *s, uint32_t now)
+void joint_safety_check_timeout(volatile joint_safety_t *s, uint32_t now)
 {
     if (s->state == JOINT_SAFE_READY && (uint32_t)(now - s->last_sample_ms) > s->sample_timeout_ms)
         fault(s, JOINT_FAULT_TIMEOUT);
 }
 
-void joint_safety_driver_fault(joint_safety_t *s)
+void joint_safety_driver_fault(volatile joint_safety_t *s)
 {
     fault(s, JOINT_FAULT_DRIVER);
 }
-void joint_safety_disarm(joint_safety_t *s)
+void joint_safety_disarm(volatile joint_safety_t *s)
 {
     if (s->state == JOINT_SAFE_READY)
         s->state = JOINT_SAFE_DISABLED;
+}
+
+void joint_safety_adc_fault(volatile joint_safety_t *s)
+{
+    fault(s, JOINT_FAULT_ADC);
 }
