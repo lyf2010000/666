@@ -1,0 +1,22 @@
+[
+  {
+    "command": "JP1=2;JP2=2",
+    "last": "DUAL A=0 DEG=9.0,12.8 RPM=0.0,0.0 IQ=0.12,0.05 JDEG=1.1,1.6 JRPM=0.0,0.0 JERR=0"
+  },
+  {
+    "command": "JP1=0;JP2=0",
+    "last": "DUAL A=0 DEG=6.6,10.4 RPM=0.0,0.0 IQ=-0.11,-0.18 JDEG=0.8,1.3 JRPM=0.0,0.0 JERR=0"
+  },
+  {
+    "command": "JP1=99;JV2=NAN",
+    "last": "DUAL A=0 DEG=6.6,10.4 RPM=0.0,0.0 IQ=-0.11,-0.18 JDEG=0.8,1.3 JRPM=0.0,0.0 JERR=2"
+  },
+  {
+    "command": "JV1=5;JV2=5",
+    "last": "DUAL A=0 DEG=502.4,505.9 RPM=14.5,19.2 IQ=0.23,0.20 JDEG=62.8,63.2 JRPM=1.8,2.4 JERR=2"
+  },
+  {
+    "command": "JV1=0;JV2=0",
+    "last": "DUAL A=0 DEG=537.0,513.2 RPM=0.0,0.0 IQ=-0.01,0.16 JDEG=67.1,64.1 JRPM=0.0,0.0 JERR=2"
+  }
+]

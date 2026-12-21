@@ -21,3 +21,7 @@
 - **ESP32-C3**：模组及 3.3V 电源历史故障见 12-20 记录；当前代码仅测试 WS2812，Wi-Fi 与 `FDCAN1` 通信尚未实现。
 - **调试记录**：最新 [2026-12-21 双轴 FOC 调试与 U9 修复记录](../../notes/2026-12-21-5010-dual-axis-bringup-and-u9-repair/README.md)；前期 [2026-12-20 调试记录](../../notes/2026-12-20-5010-g474-bringup-and-esp32-fault/README.md)。
 - 修改压缩包解压出来的文件后，须将更改同步回仓库；单纯修改本地解压目录不会自动上传。仓库当前是公开的，请勿提交 Wi-Fi 密码等敏感信息。
+
+## 8:1 output-shaft bench commands
+
+See [output interface and test limits](stm32/OUTPUT_INTERFACE.md). JP1/JP2 use output degrees, JV1/JV2 use output RPM in DUAL mode. JDEG/JRPM are motor-derived output telemetry. Startup alignment and position accuracy remain unresolved.

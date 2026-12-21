@@ -30,4 +30,9 @@
 /* Nominal 5 ms at 25 kHz; provisional bench limit, not certified timing. */
 #define JOINT_ENCODER_TIMEOUT_CYCLES 125u
 
+/* Bench output commands only; legacy commands remain motor-shaft units. */
+#define JOINT_GEAR_RATIO 8.0f
+#define JOINT_OUTPUT_POSITION_LIMIT_DEG 5.0f
+#define JOINT_OUTPUT_SPEED_LIMIT_RPM 7.5f
+
 #endif

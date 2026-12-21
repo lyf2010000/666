@@ -7,6 +7,8 @@
 #include "usbd_cdc_if.h"
 #include "Sguan_Math.h"
 #include "joint_safety.h"
+#include "joint_output_command.h"
+static volatile uint32_t joint_cmd_rejected;
 #include <stdio.h>
 
 static volatile uint8_t request; /* 1=GO1, 2=GO2, 3=STOP */
@@ -1355,17 +1357,24 @@ static void dual_live_once(void)
             int32_t d0 = (int32_t)(deg[0] * 10.0f), d1 = (int32_t)(deg[1] * 10.0f);
             int32_t r0 = (int32_t)(rpm[0] * 10.0f), r1 = (int32_t)(rpm[1] * 10.0f);
             int32_t q0 = (int32_t)(d_iq_filt[0] * 100.0f), q1 = (int32_t)(d_iq_filt[1] * 100.0f);
+            int32_t jd0 = (int32_t)((float)d0 / JOINT_GEAR_RATIO), jd1 = (int32_t)((float)d1 / JOINT_GEAR_RATIO);
+            int32_t jr0 = (int32_t)((float)r0 / JOINT_GEAR_RATIO), jr1 = (int32_t)((float)r1 / JOINT_GEAR_RATIO);
             last_tx = tick;
             HAL_GPIO_TogglePin(LED_STATUS_GPIO_Port, LED_STATUS_Pin);
             ln = snprintf(report_line, sizeof(report_line),
-                          "DUAL A=%u DEG=%s%ld.%ld,%s%ld.%ld RPM=%s%ld.%ld,%s%ld.%ld IQ=%s%ld.%02ld,%s%ld.%02ld\r\n",
+                          "DUAL A=%u DEG=%s%ld.%ld,%s%ld.%ld RPM=%s%ld.%ld,%s%ld.%ld IQ=%s%ld.%02ld,%s%ld.%02ld JDEG=%s%ld.%ld,%s%ld.%ld JRPM=%s%ld.%ld,%s%ld.%ld JERR=%lu\r\n",
                           dual_algo,
                           d0 < 0 ? "-" : "", (long)((d0 < 0 ? -d0 : d0) / 10), (long)((d0 < 0 ? -d0 : d0) % 10),
                           d1 < 0 ? "-" : "", (long)((d1 < 0 ? -d1 : d1) / 10), (long)((d1 < 0 ? -d1 : d1) % 10),
                           r0 < 0 ? "-" : "", (long)((r0 < 0 ? -r0 : r0) / 10), (long)((r0 < 0 ? -r0 : r0) % 10),
                           r1 < 0 ? "-" : "", (long)((r1 < 0 ? -r1 : r1) / 10), (long)((r1 < 0 ? -r1 : r1) % 10),
                           q0 < 0 ? "-" : "", (long)((q0 < 0 ? -q0 : q0) / 100), (long)((q0 < 0 ? -q0 : q0) % 100),
-                          q1 < 0 ? "-" : "", (long)((q1 < 0 ? -q1 : q1) / 100), (long)((q1 < 0 ? -q1 : q1) % 100));
+                          q1 < 0 ? "-" : "", (long)((q1 < 0 ? -q1 : q1) / 100), (long)((q1 < 0 ? -q1 : q1) % 100),
+                          jd0 < 0 ? "-" : "", (long)((jd0 < 0 ? -jd0 : jd0) / 10), (long)((jd0 < 0 ? -jd0 : jd0) % 10),
+                          jd1 < 0 ? "-" : "", (long)((jd1 < 0 ? -jd1 : jd1) / 10), (long)((jd1 < 0 ? -jd1 : jd1) % 10),
+                          jr0 < 0 ? "-" : "", (long)((jr0 < 0 ? -jr0 : jr0) / 10), (long)((jr0 < 0 ? -jr0 : jr0) % 10),
+                          jr1 < 0 ? "-" : "", (long)((jr1 < 0 ? -jr1 : jr1) / 10), (long)((jr1 < 0 ? -jr1 : jr1) % 10),
+                          (unsigned long)joint_cmd_rejected);
             if (ln > 0 && ln < (int)sizeof(report_line))
                 (void)CDC_Transmit_FS((uint8_t *)report_line, (uint16_t)ln);
         }
@@ -1481,6 +1490,22 @@ static void dispatch_usb_cmd(const uint8_t *data, uint32_t length)
         dual_algo = 5u;
         live_last_cmd_ms = HAL_GetTick();
         if (!dual_active && !spin_active) { spin_stop = 0; foc_mode = 2; cal_mode = 0; request = 19u; }
+    }
+    else if (length > 0u && data[0] == 'J')
+    {
+        uint8_t ax, mode;
+        float target;
+        if (dual_active && joint_output_decode(data, length, &ax, &mode, &target))
+        {
+            if (dual_algo != 0u)
+                dual_hold_mask |= (uint8_t)(1u << (1u - ax));
+            dual_algo = 0u;
+            dual_submode[ax] = mode;
+            dual_target[ax] = target;
+            live_last_cmd_ms = HAL_GetTick();
+        }
+        else if (joint_cmd_rejected < 0xffffffffu)
+            ++joint_cmd_rejected;
     }
     else if (dual_active && length >= 4u && data[2] == '=' &&
              (data[0] == 'T' || data[0] == 'P' || data[0] == 'V') &&
