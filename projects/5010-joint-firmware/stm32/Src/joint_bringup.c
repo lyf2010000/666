@@ -42,8 +42,8 @@ static int16_t cal_align_da, cal_align_db;
 #define FOC_M1_ENC_DIR (1.0f)
 #define FOC_M2_ENC_DIR (-1.0f)
 #define FOC_MAX_MOD 0.045f
-#define FOC_KP_MOD_PER_A 0.022f
-#define FOC_KI_MOD_PER_A_STEP 0.0006f
+#define FOC_KP_MOD_PER_A 0.015f
+#define FOC_KI_MOD_PER_A_STEP 0.0004f
 #define FOC_IQ_TARGET_A 0.35f
 #define FOC_IQ_POS_LIMIT_A 0.45f
 #define FOC_POS_KP_A_PER_COUNT 0.0004f
@@ -58,6 +58,7 @@ static volatile float dual_target[2];
 static volatile uint8_t foc_axis_on[2];
 static volatile float d_theta_e[2], d_id_ref[2], d_iq_ref[2], d_int_d[2], d_int_q[2];
 static volatile float d_id_filt[2], d_iq_filt[2], d_vd_out[2], d_vq_out[2];
+static volatile float d_id_lpf[2], d_iq_lpf[2];
 static volatile uint32_t d_isr_cycles[2];
 static uint16_t d_zero_e[2], d_end_e[2];
 static float d_vel_rpm[2];
@@ -224,8 +225,10 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
         math_clarke0(&i_alpha, &i_beta, ia, ib);
         math_sin_cos(d_theta_e[idx], &sn, &cs);
         math_park(&i_d, &i_q, i_alpha, i_beta, sn, cs);
-        err_d = d_id_ref[idx] - i_d;
-        err_q = d_iq_ref[idx] - i_q;
+        d_id_lpf[idx] += 0.35f * (i_d - d_id_lpf[idx]);
+        d_iq_lpf[idx] += 0.35f * (i_q - d_iq_lpf[idx]);
+        err_d = d_id_ref[idx] - d_id_lpf[idx];
+        err_q = d_iq_ref[idx] - d_iq_lpf[idx];
         d_int_d[idx] = math_limit(d_int_d[idx] + FOC_KI_MOD_PER_A_STEP * err_d, max_m, -max_m);
         d_int_q[idx] = math_limit(d_int_q[idx] + FOC_KI_MOD_PER_A_STEP * err_q, max_m, -max_m);
         ud = math_limit(FOC_KP_MOD_PER_A * err_d + d_int_d[idx], max_m, -max_m);
@@ -1076,6 +1079,7 @@ static void dual_live_once(void)
     {
         d_id_ref[i] = d_iq_ref[i] = d_int_d[i] = d_int_q[i] = 0.0f;
         d_id_filt[i] = d_iq_filt[i] = d_vd_out[i] = d_vq_out[i] = 0.0f;
+        d_id_lpf[i] = d_iq_lpf[i] = 0.0f;
         d_vel_rpm[i] = 0.0f;
         d_isr_cycles[i] = 0;
         d_zero_e[i] = d_end_e[i] = 0;
@@ -1316,12 +1320,20 @@ static void dual_live_once(void)
         if ((tick - last_tx) >= 250u)
         {
             int ln;
+            int32_t d0 = (int32_t)(deg[0] * 10.0f), d1 = (int32_t)(deg[1] * 10.0f);
+            int32_t r0 = (int32_t)(rpm[0] * 10.0f), r1 = (int32_t)(rpm[1] * 10.0f);
+            int32_t q0 = (int32_t)(d_iq_filt[0] * 100.0f), q1 = (int32_t)(d_iq_filt[1] * 100.0f);
             last_tx = tick;
             HAL_GPIO_TogglePin(LED_STATUS_GPIO_Port, LED_STATUS_Pin);
             ln = snprintf(report_line, sizeof(report_line),
-                          "DUAL A=%u DEG=%.1f,%.1f RPM=%.1f,%.1f IQ=%.2f,%.2f\r\n",
-                          dual_algo, deg[0], deg[1], rpm[0], rpm[1],
-                          d_iq_filt[0], d_iq_filt[1]);
+                          "DUAL A=%u DEG=%s%ld.%ld,%s%ld.%ld RPM=%s%ld.%ld,%s%ld.%ld IQ=%s%ld.%02ld,%s%ld.%02ld\r\n",
+                          dual_algo,
+                          d0 < 0 ? "-" : "", (long)((d0 < 0 ? -d0 : d0) / 10), (long)((d0 < 0 ? -d0 : d0) % 10),
+                          d1 < 0 ? "-" : "", (long)((d1 < 0 ? -d1 : d1) / 10), (long)((d1 < 0 ? -d1 : d1) % 10),
+                          r0 < 0 ? "-" : "", (long)((r0 < 0 ? -r0 : r0) / 10), (long)((r0 < 0 ? -r0 : r0) % 10),
+                          r1 < 0 ? "-" : "", (long)((r1 < 0 ? -r1 : r1) / 10), (long)((r1 < 0 ? -r1 : r1) % 10),
+                          q0 < 0 ? "-" : "", (long)((q0 < 0 ? -q0 : q0) / 100), (long)((q0 < 0 ? -q0 : q0) % 100),
+                          q1 < 0 ? "-" : "", (long)((q1 < 0 ? -q1 : q1) / 100), (long)((q1 < 0 ? -q1 : q1) % 100));
             if (ln > 0 && ln < (int)sizeof(report_line))
                 (void)CDC_Transmit_FS((uint8_t *)report_line, (uint16_t)ln);
         }
@@ -1360,10 +1372,10 @@ void JointBringup_Init(void)
     /* Diagnostic timing experiment: clock idle low, sample on falling edge. */
     hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
     hspi1.Init.CLKPhase = SPI_PHASE_2EDGE;
-    hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_256;
+    hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_64;
     hspi3.Init.CLKPolarity = SPI_POLARITY_LOW;
     hspi3.Init.CLKPhase = SPI_PHASE_2EDGE;
-    hspi3.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_256;
+    hspi3.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_64;
     if (HAL_SPI_Init(&hspi1) != HAL_OK || HAL_SPI_Init(&hspi3) != HAL_OK)
         Error_Handler();
     HAL_NVIC_SetPriority(EXTI15_10_IRQn, 1, 0);
