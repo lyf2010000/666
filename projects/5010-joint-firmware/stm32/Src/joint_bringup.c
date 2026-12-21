@@ -1700,10 +1700,10 @@ void JointBringup_Poll(void)
     if (dual_end_pending)
     {
         n = snprintf(report_line, sizeof(report_line),
-                     "DUAL_END RES=%u ERR=%u FLT=%u,%u CYC=%lu,%lu E=%u,%u\r\n",
+                     "DUAL_END RES=%u ERR=%u FLT=%u,%u CYC=%lu,%lu E=%u,%u ZERO=%u,%u\r\n",
                      dual_result, dual_err, safety_test[0].fault, safety_test[1].fault,
                      (unsigned long)d_isr_cycles[0], (unsigned long)d_isr_cycles[1],
-                     d_end_e[0], d_end_e[1]);
+                     d_end_e[0], d_end_e[1], d_zero_e[0], d_zero_e[1]);
         if (n > 0 && n < (int)sizeof(report_line) &&
             CDC_Transmit_FS((uint8_t *)report_line, (uint16_t)n) == USBD_OK)
         {

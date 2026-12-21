@@ -50,3 +50,26 @@ Independent current calibration, repeatable electrical zero calibration,
 encoder fault-injection timing, persistent zero, output-angle conversion,
 soft limits and voltage/temperature protection remain incomplete.
 Do not install leg linkages or raise current limits based on these tests.
+
+## Follow-up: startup zero repeatability
+
+Active firmware now appends ZERO=M1,M2 raw encoder counts to DUAL_END;
+control parameters and alignment procedure unchanged. Build: 0 errors/warnings;
+ST-LINK program/readback verification passed. Three short DUAL holds stopped
+normally with ERR=0 FLT=0,0. Outputs are off at session end.
+
+| Run | M1 raw zero | M2 raw zero | Late motor degrees M1/M2 |
+|---|---|---|---|
+| 1 | 2265 | 12740 | 5.9 / -7.8 |
+| 2 | 2265 | 12739 | 6.3 / -7.6 |
+| 3 | 2283 | 12739 | 5.9 / -7.7 |
+
+M1 raw-zero span 18 counts = 0.396 motor degrees, 2.77 electrical degrees
+at 7 pole pairs. M2 span 1 count = 0.022 motor degrees. This is repeatability
+at one local mechanical region, not evidence of absolute electrical accuracy
+or behavior across a full revolution. No zero was written to Flash.
+
+Existing position control is PD with no position integral. Static error under
+friction is possible; no claim is made that friction alone causes the measured
+errors. Current calibration and electrical-zero accuracy remain unverified.
+The unrelated timing candidate remains rejected; only diagnostics changed.
