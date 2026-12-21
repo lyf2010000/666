@@ -194,7 +194,15 @@ DUAL_END RES=4 FLT=0,0 CYC=100078,100078 E=16263,13311
   - `V1/V2 = 800 RPM`：`781~815 / 789~821 RPM`（末帧 `795.2, 795.3 RPM`，`IQ = 0.04~0.14A`）；
   - `V1/V2 = 0 RPM`：平滑刹停 `0.0, 0.0 RPM`；`STOP` 返回单次 `DUAL_END RES=4 ERR=0 FLT=0,0 CYC=125033,125033`（无直通或 DRV 故障）。
 
-## 17. 待办与安全提示
+## 17. 当前安全提示与后续待办
 
-- `TIM1/TIM8` 硬件 `BKIN` 刹车仍为 `TIM_BREAK_DISABLE`，目前依赖 `EXTI15_10` 与软件电流保护（`124` 计数，名义约 `2.0A` 峰值，未校准）。
-- 提高母线电压（如接 6S 24V 电池）或切入 SguanFOC 闭环前，需完成：电流增益校准、M1 极对数复测、硬件 `BKIN` 启用与急停验证。
+- **当前保护状态**：`TIM1/TIM8` 硬件 `BKIN` 刹车仍为 `TIM_BREAK_DISABLE`（当前 PCB 版本将 `M1/M2_DRV_NFAULT` 接至 `PD10/PD12` `EXTI`，未接到 `TIM1/TIM8_BKIN` 引脚），目前依赖软件过流保护（`JOINT_TRIAL_CURRENT_COUNTS = 248u`，名义约 `4.0A` 峰值，未校准）+ `DRV8320S` `nFAULT` `EXTI` 中断 + 串口 `STOP` 指令。
+- **安装行星减速器与腿杆前**：
+  1. 将标定后的电角度零点写入 **Flash**，取消盲目的上电强吸对齐，防止带腿杆撞限位；
+  2. 增加 **8:1 减速比换算** 与 **关节角度软限位**；
+  3. 增加 **MIT 阻抗模式**（`pos / vel / kp / kd / tau_ff`）。
+- **大扭矩 / 整机联调前**：
+  1. 使用钳形表校准 `INA240` 电流采样增益；
+  2. 启用 `VBUS_ADC`（`PA2`）过压/欠压保护与 `NTC`（`PC0/PC1`）过温降额/关断；
+  3. 实现 `FDCAN1`（`PD0/PD1`）1 kHz 通信协议及 `50~100ms` 心跳看门狗；
+  4. 如需重新用 CubeMX 生成代码，先将 `G474_DualFOC.ioc` 与手动修改的 `Src/tim.c`（`Period = 3400`、`DeadTime = 34`）同步（`MT6701` SPI `/64` 目前在 `Src/joint_bringup.c` 运行时覆写）。
