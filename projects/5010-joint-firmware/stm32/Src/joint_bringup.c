@@ -39,7 +39,7 @@ static int16_t cal_align_da, cal_align_db;
 #define FOC_CURRENT_A_PER_COUNT (3.3f / 4096.0f / (0.001f * 50.0f))
 #define FOC_M1_POLE_PAIRS 7.0f
 #define FOC_M2_POLE_PAIRS 7.0f
-#define FOC_M1_ENC_DIR (-1.0f)
+#define FOC_M1_ENC_DIR (1.0f)
 #define FOC_M2_ENC_DIR (-1.0f)
 #define FOC_MAX_MOD 0.08f
 #define FOC_KP_MOD_PER_A 0.06f
