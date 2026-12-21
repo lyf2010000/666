@@ -53,6 +53,7 @@ static int16_t cal_align_da, cal_align_db;
 #define FOC_IQ_VEL_LIMIT_A 0.50f
 static volatile uint8_t foc_active, foc_mode, foc_result, foc_pos_mode; /* 0=CUR, 1=POS, 2=VEL, 3=LIVE, 4=DUAL */
 static volatile uint8_t dual_active, dual_submode[2];
+static volatile uint8_t dual_algo; /* 0=FREE, 1=SYNC, 2=HAPTIC, 3=SPRING, 4=DETENT, 5=WAVE */
 static volatile float dual_target[2];
 static volatile uint8_t foc_axis_on[2];
 static volatile float d_theta_e[2], d_id_ref[2], d_iq_ref[2], d_int_d[2], d_int_q[2];
@@ -215,7 +216,7 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
         SguanQ ia = (SguanQ)((int32_t)a - (int32_t)safety_test[idx].offset_a) * FOC_CURRENT_A_PER_COUNT;
         SguanQ ib = (SguanQ)((int32_t)b - (int32_t)safety_test[idx].offset_b) * FOC_CURRENT_A_PER_COUNT;
         SguanQ i_alpha, i_beta, i_d, i_q, sn, cs, err_d, err_q, ud, uq, u_alpha, u_beta, du, dv, dw;
-        const float max_m = 0.06f;
+        const float max_m = 0.045f; /* safe for both 12V bench and 6S (~25V) */
         math_clarke0(&i_alpha, &i_beta, ia, ib);
         math_sin_cos(d_theta_e[idx], &sn, &cs);
         math_park(&i_d, &i_q, i_alpha, i_beta, sn, cs);
@@ -1131,7 +1132,7 @@ static void dual_live_once(void)
     if (dual_result != 5u) goto dual_finish;
     {
         float du, dv, dw;
-        (void)math_svpwm(0.025f, 0.0f, &du, &dv, &dw);
+        (void)math_svpwm(0.018f, 0.0f, &du, &dv, &dw); /* gentle on both 12V and 6S */
         TIM1->CCR1 = TIM8->CCR1 = (uint32_t)(du * JOINT_PWM_PERIOD_TICKS);
         TIM1->CCR2 = TIM8->CCR2 = (uint32_t)(dv * JOINT_PWM_PERIOD_TICKS);
         TIM1->CCR3 = TIM8->CCR3 = (uint32_t)(dw * JOINT_PWM_PERIOD_TICKS);
@@ -1158,7 +1159,7 @@ static void dual_live_once(void)
     foc_axis_on[0] = foc_axis_on[1] = 1;
     dual_active = 1;
     start = last_vel_tick = live_last_cmd_ms = HAL_GetTick();
-    while ((HAL_GetTick() - start) < 30000u)
+    while ((HAL_GetTick() - start) < 300000u)
     {
         uint32_t tick = HAL_GetTick();
         joint_safety_check_timeout(&safety_test[0], tick);
@@ -1169,7 +1170,7 @@ static void dual_live_once(void)
             HAL_GPIO_ReadPin(flt_p[1], flt_pin[1]) == GPIO_PIN_RESET)
         { dual_result = 3; goto dual_finish; }
         if (spin_stop) { dual_result = 4; goto dual_finish; }
-        if ((tick - live_last_cmd_ms) > 15000u) { dual_result = 5; goto dual_finish; }
+        if ((tick - live_last_cmd_ms) > 60000u) { dual_result = 5; goto dual_finish; }
         for (i = 0; i < 2u; ++i)
         {
             if (read_encoder(espi[i], ecs_p[i], ecs_pin[i], &enc, &est) == HAL_OK)
@@ -1207,14 +1208,68 @@ static void dual_live_once(void)
                 }
             }
         }
-        for (i = 0; i < 2u; ++i)
+        if (dual_algo == 1u)
         {
-            if (dual_submode[i] == 0u)
-                d_iq_ref[i] = math_limit(dual_target[i], 0.35f, -0.35f);
-            else if (dual_submode[i] == 1u)
+            /* SYNC: M1 free/light damping, M2 tracks M1 angle */
+            float m1_deg = edir[0] * ((float)unwrapped[0] * 360.0f / 16384.0f);
+            int32_t m2_tgt = (int32_t)(edir[1] * (m1_deg * 16384.0f / 360.0f));
+            d_iq_ref[0] = math_limit(-0.0005f * d_vel_rpm[0], 0.15f, -0.15f);
+            d_iq_ref[1] = math_limit(edir[1] * FOC_POS_KP_A_PER_COUNT * (float)(m2_tgt - unwrapped[1]), 0.45f, -0.45f);
+        }
+        else if (dual_algo == 2u)
+        {
+            /* HAPTIC: bilateral mirror force feedback (move either, feel the other) */
+            float deg1 = edir[0] * ((float)unwrapped[0] * 360.0f / 16384.0f);
+            float deg2 = edir[1] * ((float)unwrapped[1] * 360.0f / 16384.0f);
+            float diff = deg2 - deg1;
+            d_iq_ref[0] = math_limit(edir[0] * (0.014f * diff) - 0.0006f * d_vel_rpm[0], 0.40f, -0.40f);
+            d_iq_ref[1] = math_limit(edir[1] * (-0.014f * diff) - 0.0006f * d_vel_rpm[1], 0.40f, -0.40f);
+        }
+        else if (dual_algo == 3u)
+        {
+            /* SPRING: virtual spring-damper centered at 0 deg on both axes */
+            for (i = 0; i < 2u; ++i)
             {
-                int32_t ptgt = (int32_t)(edir[i] * (dual_target[i] * 16384.0f / 360.0f));
-                d_iq_ref[i] = math_limit(edir[i] * FOC_POS_KP_A_PER_COUNT * (float)(ptgt - unwrapped[i]), 0.35f, -0.35f);
+                float deg = edir[i] * ((float)unwrapped[i] * 360.0f / 16384.0f);
+                d_iq_ref[i] = math_limit(edir[i] * (-0.012f * deg) - 0.0012f * d_vel_rpm[i], 0.45f, -0.45f);
+            }
+        }
+        else if (dual_algo == 4u)
+        {
+            /* DETENT: virtual 12-step magnetic knob (30 deg per click) */
+            for (i = 0; i < 2u; ++i)
+            {
+                float deg = edir[i] * ((float)unwrapped[i] * 360.0f / 16384.0f);
+                float slot = (float)((int32_t)((deg + (deg >= 0.0f ? 15.0f : -15.0f)) / 30.0f)) * 30.0f;
+                float err_deg = slot - deg;
+                d_iq_ref[i] = math_limit(edir[i] * (0.028f * err_deg) - 0.0010f * d_vel_rpm[i], 0.45f, -0.45f);
+            }
+        }
+        else if (dual_algo == 5u)
+        {
+            /* WAVE: smooth dual-axis anti-phase +/-90 deg sine wave (0.5 Hz) */
+            float s_w, c_w;
+            float ph = 6.2831853f * 0.5f * ((float)(tick - start) * 0.001f);
+            math_sin_cos(ph, &s_w, &c_w);
+            (void)c_w;
+            for (i = 0; i < 2u; ++i)
+            {
+                float tgt_deg = (i == 0u ? 90.0f : -90.0f) * s_w;
+                int32_t ptgt = (int32_t)(edir[i] * (tgt_deg * 16384.0f / 360.0f));
+                d_iq_ref[i] = math_limit(edir[i] * FOC_POS_KP_A_PER_COUNT * (float)(ptgt - unwrapped[i]), 0.40f, -0.40f);
+            }
+        }
+        else
+        {
+            for (i = 0; i < 2u; ++i)
+            {
+                if (dual_submode[i] == 0u)
+                    d_iq_ref[i] = math_limit(dual_target[i], 0.45f, -0.45f);
+                else if (dual_submode[i] == 1u)
+                {
+                    int32_t ptgt = (int32_t)(edir[i] * (dual_target[i] * 16384.0f / 360.0f));
+                    d_iq_ref[i] = math_limit(edir[i] * FOC_POS_KP_A_PER_COUNT * (float)(ptgt - unwrapped[i]), 0.45f, -0.45f);
+                }
             }
         }
         if ((tick - last_tx) >= 250u)
@@ -1222,8 +1277,8 @@ static void dual_live_once(void)
             int ln;
             last_tx = tick;
             ln = snprintf(report_line, sizeof(report_line),
-                          "DUAL E=%u,%u RPM=%.1f,%.1f IQ=%.2f,%.2f\r\n",
-                          d_end_e[0], d_end_e[1], d_vel_rpm[0], d_vel_rpm[1],
+                          "DUAL A=%u E=%u,%u RPM=%.1f,%.1f IQ=%.2f,%.2f\r\n",
+                          dual_algo, d_end_e[0], d_end_e[1], d_vel_rpm[0], d_vel_rpm[1],
                           d_iq_filt[0], d_iq_filt[1]);
             if (ln > 0 && ln < (int)sizeof(report_line))
                 (void)CDC_Transmit_FS((uint8_t *)report_line, (uint16_t)ln);
@@ -1303,11 +1358,42 @@ void JointBringup_OnUsbPacket(const uint8_t *data, uint32_t length)
         live_target = parse_signed_float(data + 2u, length - 2u);
         live_last_cmd_ms = HAL_GetTick();
     }
+    else if (dual_active && length >= 4u && data[0] == 'F' && data[1] == 'R' && data[2] == 'E' && data[3] == 'E')
+    {
+        dual_algo = 0u;
+        live_last_cmd_ms = HAL_GetTick();
+    }
+    else if (dual_active && length >= 4u && data[0] == 'S' && data[1] == 'Y' && data[2] == 'N' && data[3] == 'C')
+    {
+        dual_algo = 1u;
+        live_last_cmd_ms = HAL_GetTick();
+    }
+    else if (dual_active && length >= 6u && data[0] == 'H' && data[1] == 'A' && data[2] == 'P' && data[3] == 'T' && data[4] == 'I' && data[5] == 'C')
+    {
+        dual_algo = 2u;
+        live_last_cmd_ms = HAL_GetTick();
+    }
+    else if (dual_active && length >= 6u && data[0] == 'S' && data[1] == 'P' && data[2] == 'R' && data[3] == 'I' && data[4] == 'N' && data[5] == 'G')
+    {
+        dual_algo = 3u;
+        live_last_cmd_ms = HAL_GetTick();
+    }
+    else if (dual_active && length >= 6u && data[0] == 'D' && data[1] == 'E' && data[2] == 'T' && data[3] == 'E' && data[4] == 'N' && data[5] == 'T')
+    {
+        dual_algo = 4u;
+        live_last_cmd_ms = HAL_GetTick();
+    }
+    else if (dual_active && length >= 4u && data[0] == 'W' && data[1] == 'A' && data[2] == 'V' && data[3] == 'E')
+    {
+        dual_algo = 5u;
+        live_last_cmd_ms = HAL_GetTick();
+    }
     else if (dual_active && length >= 4u && data[2] == '=' &&
              (data[0] == 'T' || data[0] == 'P' || data[0] == 'V') &&
              (data[1] == '1' || data[1] == '2'))
     {
         uint8_t ax = (uint8_t)(data[1] - '1');
+        dual_algo = 0u;
         dual_submode[ax] = (uint8_t)(data[0] == 'T' ? 0u : (data[0] == 'P' ? 1u : 2u));
         dual_target[ax] = parse_signed_float(data + 3u, length - 3u);
         live_last_cmd_ms = HAL_GetTick();
@@ -1319,6 +1405,7 @@ void JointBringup_OnUsbPacket(const uint8_t *data, uint32_t length)
         spin_stop = 0;
         foc_mode = 2;
         cal_mode = 0;
+        dual_algo = 0u;
         dual_submode[0] = dual_submode[1] = 1u;
         dual_target[0] = dual_target[1] = 0.0f;
         request = 19u;
