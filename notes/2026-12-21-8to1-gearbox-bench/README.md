@@ -142,3 +142,35 @@ New JZ1/JZ2 captures a low-speed FREE-position pose and arms motor-derived +/-10
 ## Persistent electrical calibration and normal startup without alignment
 
 See projects/5010-joint-firmware/stm32/PERSISTENT_CALIBRATION.md. Blank record refused DUAL (ERR=16, CYC=0); explicit CALDUAL + STOP produced saveable offsets. Two slots saved/read back; two MCU software resets retained SEQ=2. Normal DUAL ran at displaced positions without forced alignment, low-speed +/-2 output RPM test and subsequent hold both stopped without faults. Mechanical absolute origin, loaded legs, cold power-cycle, power-fail/ECC and independent current calibration remain unverified. Motors left off.
+
+## User-confirmed battery+USB disconnect/reconnect follow-up
+
+User explicitly confirmed disconnecting BOTH battery and USB until LEDs off,
+then reconnecting. CINFO: VALID=1 SEQ=2 ZERO=16220,12679 RAM=0. This confirms
+retention across that user-reported cold reconnect; the physical disconnect
+itself was not instrumented. Normal DUAL startup telemetry showed no angle
+change and approximately zero Iq. It did not execute the alignment branch.
+
+Small +/-2-degree commands then produced only about 0.1-0.2 inferred output
+degrees; the 0.8-second +/-1 RPM test was also inconclusive. No position
+acceptance is claimed. STOP succeeded. Diagnostics after stop: VBUS_ADC=2604,
+about 23.1 V using nominal 3.3-V ADC and 11:1 divider; both DRV status clear.
+ADC diagnostic required MCU reset to restore injected configuration.
+
+Same-limit explicit fresh CALDUAL (no Flash save) produced raw zeros 6858,
+3386. Relative to stored offsets at 7 pole pairs, modulo electrical-cycle
+differences were about 0.044 and 10.657 degrees respectively. Fresh-alignment
+small positions moved to approximately +1.4/-1.4 output degrees; return M2
+retained about -1 degree. This does not isolate a single root cause. Current
+conversion, friction, sensor/alignment accuracy remain possible contributors.
+
+Flash was NOT overwritten: SEQ=2 and stored zeros unchanged. Subsequent normal
+DUAL speed runs therefore used Flash, not the temporary RAM candidate.
++3 and -3 output RPM runs (2.5 s, heartbeat) gave signed motor angle travel
+about +230.7/+257.1 and -248.4/-253.9 degrees over late sample windows; both
+then ramped to zero and STOP returned without faults. Max sampled nominal Iq
+0.38 A. These starts were after the comparison calibration had repositioned
+the rotor, so they are not an independent pristine cold-start speed test.
+No control parameters, current limits or stored calibration changed in this
+follow-up. Outputs left disabled. Small-angle performance remains unresolved;
+not authorization for leg attachment or loaded operation.
