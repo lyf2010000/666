@@ -56,7 +56,7 @@ static volatile uint8_t dual_active, dual_submode[2];
 static volatile uint8_t dual_algo; /* 0=FREE, 1=SYNC, 2=HAPTIC, 3=SPRING, 4=DETENT, 5=WAVE */
 static volatile float dual_target[2];
 static volatile uint8_t foc_axis_on[2];
-static volatile float d_theta_e[2], d_id_ref[2], d_iq_ref[2], d_int_d[2], d_int_q[2];
+static volatile float d_theta_e[2], d_omega_e[2], d_id_ref[2], d_iq_ref[2], d_int_d[2], d_int_q[2];
 static volatile float d_id_filt[2], d_iq_filt[2], d_vd_out[2], d_vq_out[2];
 static volatile float d_id_lpf[2], d_iq_lpf[2];
 static volatile uint32_t d_isr_cycles[2];
@@ -222,11 +222,17 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *adc)
         SguanQ ib = (SguanQ)((int32_t)b - (int32_t)safety_test[idx].offset_b) * FOC_CURRENT_A_PER_COUNT;
         SguanQ i_alpha, i_beta, i_d, i_q, sn, cs, err_d, err_q, ud, uq, u_alpha, u_beta, du, dv, dw;
         const float max_m = 0.16f; /* up to ~1200 RPM on 6S (~25V) */
+        {
+            float th = d_theta_e[idx] + d_omega_e[idx] * 0.00004f;
+            if (th >= 6.2831853f) th -= 6.2831853f;
+            if (th < 0.0f) th += 6.2831853f;
+            d_theta_e[idx] = th;
+        }
         math_clarke0(&i_alpha, &i_beta, ia, ib);
         math_sin_cos(d_theta_e[idx], &sn, &cs);
         math_park(&i_d, &i_q, i_alpha, i_beta, sn, cs);
-        d_id_lpf[idx] += 0.35f * (i_d - d_id_lpf[idx]);
-        d_iq_lpf[idx] += 0.35f * (i_q - d_iq_lpf[idx]);
+        d_id_lpf[idx] += 0.50f * (i_d - d_id_lpf[idx]);
+        d_iq_lpf[idx] += 0.50f * (i_q - d_iq_lpf[idx]);
         err_d = d_id_ref[idx] - d_id_lpf[idx];
         err_q = d_iq_ref[idx] - d_iq_lpf[idx];
         d_int_d[idx] = math_limit(d_int_d[idx] + FOC_KI_MOD_PER_A_STEP * err_d, max_m, -max_m);
@@ -1081,6 +1087,7 @@ static void dual_live_once(void)
         d_id_ref[i] = d_iq_ref[i] = d_int_d[i] = d_int_q[i] = 0.0f;
         d_id_filt[i] = d_iq_filt[i] = d_vd_out[i] = d_vq_out[i] = 0.0f;
         d_id_lpf[i] = d_iq_lpf[i] = 0.0f;
+        d_omega_e[i] = 0.0f;
         d_vel_rpm[i] = 0.0f;
         d_isr_cycles[i] = 0;
         d_zero_e[i] = d_end_e[i] = 0;
@@ -1219,7 +1226,9 @@ static void dual_live_once(void)
                     float th = edir[i] * pp[i] * ((float)d * two_pi / 16384.0f);
                     while (th >= two_pi) th -= two_pi;
                     while (th < 0.0f) th += two_pi;
+                    primask = __get_PRIMASK(); __disable_irq();
                     d_theta_e[i] = th;
+                    __set_PRIMASK(primask);
                 }
                 d_end_e[i] = enc;
             }
@@ -1235,6 +1244,7 @@ static void dual_live_once(void)
                 float raw_rpm = edir[i] * (((float)(unwrapped[i] - vel_prev[i]) / 16384.0f) / dt_s * 60.0f);
                 vel_prev[i] = unwrapped[i];
                 d_vel_rpm[i] += 0.20f * (raw_rpm - d_vel_rpm[i]);
+                d_omega_e[i] = d_vel_rpm[i] * (6.2831853f / 60.0f) * pp[i];
                 if (dual_algo == 0u && dual_submode[i] == 2u)
                 {
                     float trpm = math_limit(dual_target[i], 1200.0f, -1200.0f);
