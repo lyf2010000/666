@@ -1,0 +1,52 @@
+# 8:1 gearbox bench session, 2026-12-21
+
+User confirms 8:1 reducers, encoders on motor shafts, no legs/linkages.
+User observed normal mechanical rotation in the preceding low-speed test.
+All command/telemetry angles and speeds remain MOTOR-shaft units.
+
+## Active firmware
+
+Active desktop project and board restored to ced65ed (encoder freshness guard).
+Keil recompiled joint_bringup.c after rollback: 0 errors, 0 warnings.
+ST-LINK programming and readback verification passed. Both motors stopped.
+Original board flash backup: C:/Users/Temp/g474-before-encoder-guard-20261221.bin.
+
+## Baseline speed test
+
+Targets +20, +60, -20 motor RPM, each for about 3.2 seconds.
+Approximate angle-derived mean RPM over late telemetry windows:
+
+| Target | M1 | M2 |
+|---|---|---|
+| +20 | +22.4 | +18.7 |
+| +60 | +58.6 | +57.5 |
+| -20 | -18.7 | -20.4 |
+
+Host-arrival timestamps and 250-ms telemetry are approximate measurements,
+not an independent tachometer or evidence of instantaneous speed stability.
+Instantaneous telemetry varied widely. STOP returned ERR=0 FLT=0,0.
+
+## Candidate rejected for further testing
+
+Candidate normalized outer-loop ramp, filter and integral updates to actual
+elapsed time, with unchanged nominal 10-ms tuning; host tests and compile passed.
+In its first +20 RPM run, M1 measured Iq telemetry reached 0.61 A, exceeding
+this session's provisional 0.60 A host guard. Script sent STOP immediately;
+DUAL_END ERR=0 FLT=0,0. Test aborted; no claims of improved control are made.
+This alone does not prove the change caused the increase. Startup alignment,
+friction, zero calibration and run-to-run variation remain confounders.
+The candidate was NOT adopted or pushed as active source.
+
+## Software current-fault regression after rollback
+
+SFT: SAFETY=2 FAULT=2,0 MOE=0,0 EN=0,0.
+SF2: SAFETY=2 FAULT=0,2 MOE=0,0 EN=0,0.
+These are synthetic ADC-fault tests with outputs already off; they do not
+measure shutdown latency under real current or validate encoder fault timing.
+
+## Remaining work
+
+Independent current calibration, repeatable electrical zero calibration,
+encoder fault-injection timing, persistent zero, output-angle conversion,
+soft limits and voltage/temperature protection remain incomplete.
+Do not install leg linkages or raise current limits based on these tests.
