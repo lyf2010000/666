@@ -112,3 +112,21 @@ Candidate reverted to output-interface firmware 860ee78; no integral trim
 is retained in active source. This is not proof of a single root cause;
 friction, actual current gain, electrical calibration and geometry remain
 possible contributors. No legs/linkages attached. Raw serial log included.
+
+## Printed reducer speed sweep and softer command acceleration
+
+User identified reducer as PLA/PETG printed. No gain increase was made to
+compensate for presumed backlash, which is unmeasured at the output shaft.
+Original-ramp +/-3,+/-5,+/-7.5 output RPM sweep completed, STOP ERR=0 FLT=0,0.
+Motor-encoder-derived late mean output RPM (M1/M2):
++3: 3.04/2.83; +5: 4.86/5.13; +7.5: 7.60/7.47;
+-3: -3.00/-3.05; -5: -4.85/-4.98; -7.5: -7.74/-7.49.
+Both zero-speed segments reached zero. Max sampled nominal Iq was 0.60 A.
+
+JV command ramp changed to 3 output RPM/s; current gains/limits unchanged,
+STOP still directly disables. Tests and compile passed, board verified.
+Repeat +/-5 and zero: late means 4.27/5.78 and -4.94/-5.38, final zeros 0/0.
+No claim of better physical speed ripple or lower current from this short,
+non-identical sample set. Only commanded acceleration is explicitly bounded.
+Max sampled nominal Iq 0.51 A. Final STOP ERR=0 FLT=0,0.
+Desktop, board and portable ZIP updated, motors left disabled.

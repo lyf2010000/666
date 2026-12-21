@@ -25,5 +25,9 @@ int main(void)
  bad("JP3=1");bad("JP1=1x");bad("JP1=1.2.3");
  bad("JP1=NAN");bad("JP1=INF");bad("JV1=1E2");
  bad("JP1=999999999999999999999999999999");
+ assert(fabsf(joint_output_ramp_delta(60,.01f)-.24f)<.00001f);
+ assert(fabsf(joint_output_ramp_delta(-60,.02f)+.48f)<.00001f);
+ assert(joint_output_ramp_delta(.1f,.01f)==.1f);
+ assert(joint_output_ramp_delta(60,.1f)==0);
  puts("Output command parser and bounds tests passed");return 0;
 }

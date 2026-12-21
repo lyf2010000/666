@@ -1,0 +1,62 @@
+[
+  {
+    "target_output_rpm": 5,
+    "late_mean_output_rpm": [
+      4.27,
+      5.78
+    ],
+    "peak_sampled_nominal_iq": [
+      0.46,
+      0.51
+    ],
+    "last_motor_rpm": [
+      7.7,
+      92.7
+    ]
+  },
+  {
+    "target_output_rpm": 0,
+    "late_mean_output_rpm": [
+      0.0,
+      0.0
+    ],
+    "peak_sampled_nominal_iq": [
+      0.34,
+      0.32
+    ],
+    "last_motor_rpm": [
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "target_output_rpm": -5,
+    "late_mean_output_rpm": [
+      -4.94,
+      -5.38
+    ],
+    "peak_sampled_nominal_iq": [
+      0.39,
+      0.48
+    ],
+    "last_motor_rpm": [
+      -34.7,
+      -6.5
+    ]
+  },
+  {
+    "target_output_rpm": 0,
+    "late_mean_output_rpm": [
+      0.0,
+      0.0
+    ],
+    "peak_sampled_nominal_iq": [
+      0.21,
+      0.39
+    ],
+    "last_motor_rpm": [
+      0.0,
+      0.0
+    ]
+  }
+]

@@ -40,4 +40,14 @@ static __inline int joint_output_decode(const uint8_t *s, uint32_t n,
     *target = sign * value * JOINT_GEAR_RATIO;
     return 1;
 }
+/* Error and result are motor RPM; bound is specified in output RPM/s. */
+static __inline float joint_output_ramp_delta(float error, float dt_s)
+{
+    float limit;
+    if (dt_s <= 0.0f || dt_s > 0.05f) return 0.0f;
+    limit = JOINT_OUTPUT_ACCEL_RPM_PER_S * JOINT_GEAR_RATIO * dt_s;
+    if (error > limit) return limit;
+    if (error < -limit) return -limit;
+    return error;
+}
 #endif

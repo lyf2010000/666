@@ -55,6 +55,7 @@ static int16_t cal_align_da, cal_align_db;
 #define FOC_IQ_VEL_LIMIT_A 0.50f
 static volatile uint8_t foc_active, foc_mode, foc_result, foc_pos_mode; /* 0=CUR, 1=POS, 2=VEL, 3=LIVE, 4=DUAL */
 static volatile uint8_t dual_active, dual_submode[2];
+static volatile uint8_t dual_output_speed_mode[2];
 static volatile uint8_t dual_algo; /* 0=FREE, 1=SYNC, 2=HAPTIC, 3=SPRING, 4=DETENT, 5=WAVE */
 static volatile float dual_target[2];
 static volatile uint8_t foc_axis_on[2];
@@ -1097,6 +1098,7 @@ static void dual_live_once(void)
     dual_end_pending = 0;
     dual_hold_mask = 0;
     dual_active = 0;
+    dual_output_speed_mode[0] = dual_output_speed_mode[1] = 0;
     foc_axis_on[0] = foc_axis_on[1] = 0;
     for (i = 0; i < 2u; ++i)
     {
@@ -1267,7 +1269,9 @@ static void dual_live_once(void)
                 if (dual_algo == 0u && dual_submode[i] == 2u)
                 {
                     float trpm = math_limit(dual_target[i], 1200.0f, -1200.0f);
-                    float step_r = math_limit(trpm - vel_cmd_rpm[i], 8.0f, -8.0f); /* 800 RPM/s ramp */
+                    float step_r = dual_output_speed_mode[i]
+                        ? joint_output_ramp_delta(trpm - vel_cmd_rpm[i], dt_s)
+                        : math_limit(trpm - vel_cmd_rpm[i], 8.0f, -8.0f);
                     float verr;
                     vel_cmd_rpm[i] += step_r;
                     verr = vel_cmd_rpm[i] - d_vel_rpm[i];
@@ -1381,6 +1385,7 @@ static void dual_live_once(void)
     }
 dual_finish:
     dual_active = 0;
+    dual_output_speed_mode[0] = dual_output_speed_mode[1] = 0;
     foc_axis_on[0] = foc_axis_on[1] = 0;
     stop_outputs();
     driver_diagnostic_active = 0;
@@ -1501,6 +1506,7 @@ static void dispatch_usb_cmd(const uint8_t *data, uint32_t length)
                 dual_hold_mask |= (uint8_t)(1u << (1u - ax));
             dual_algo = 0u;
             dual_submode[ax] = mode;
+            dual_output_speed_mode[ax] = (uint8_t)(mode == 2u);
             dual_target[ax] = target;
             live_last_cmd_ms = HAL_GetTick();
         }
@@ -1516,6 +1522,7 @@ static void dispatch_usb_cmd(const uint8_t *data, uint32_t length)
             dual_hold_mask |= (uint8_t)(1u << (1u - ax));
         dual_algo = 0u;
         dual_submode[ax] = (uint8_t)(data[0] == 'T' ? 0u : (data[0] == 'P' ? 1u : 2u));
+        dual_output_speed_mode[ax] = 0;
         dual_target[ax] = parse_signed_float(data + 3u, length - 3u);
         live_last_cmd_ms = HAL_GetTick();
     }

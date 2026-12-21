@@ -29,3 +29,23 @@ JV1/JV2=5 rotated both motors; JV=0 stopped, final STOP ERR=0 FLT=0,0.
 Nominal current conversion is uncalibrated. Electrical zero persistence,
 mechanical limits, full encoder shutdown timing and load validation remain
 incomplete. The earlier motion-timing candidate remains reverted.
+
+## Printed reducer command ramp
+
+User reports a PLA/PETG printed reducer. JV1/JV2 now limit commanded
+output acceleration/deceleration to 3 RPM/s (24 motor RPM/s at 8:1),
+using actual outer-loop elapsed time. 0 to 5 output RPM takes nominally
+1.67 seconds in the command ramp, not a guarantee of physical acceleration.
+STOP still disables outputs immediately, bypassing the ramp. JV=0 instead
+requests a controlled ramp to zero. Motor-unit legacy V commands retain
+prior behavior and can bypass this softer ramp. Target limits are not
+measured overspeed or travel protection. No load-bearing approval implied.
+Current gains/limits and the position PD controller remain unchanged.
+The rejected position-integral candidate has not been reintroduced.
+
+Host ramp/parser tests passed; Keil 0 errors/warnings and ST-LINK verify passed.
+Soft-ramp bench +5 and -5 output RPM responded; both zero segments stopped.
+Late-window encoder-derived means: +4.27/+5.78 and -4.94/-5.38 output RPM.
+Peak sampled nominal Iq <=0.51 A; telemetry does not bound actual peaks.
+Final STOP ERR=0 FLT=0,0. This does not validate instantaneous speed precision,
+actual output position, gear strength or operation with legs/linkages.
