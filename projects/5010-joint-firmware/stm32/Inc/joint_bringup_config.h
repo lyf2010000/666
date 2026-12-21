@@ -25,6 +25,6 @@
 #define JOINT_DIAGNOSTIC_PERIOD_MS 250u
 
 /* Must match TIM1/TIM8 Period in tim.c and the final CubeMX .ioc. */
-#define JOINT_PWM_PERIOD_TICKS 4250u
+#define JOINT_PWM_PERIOD_TICKS 3400u
 
 #endif

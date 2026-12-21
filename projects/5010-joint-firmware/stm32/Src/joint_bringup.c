@@ -42,8 +42,8 @@ static int16_t cal_align_da, cal_align_db;
 #define FOC_M1_ENC_DIR (1.0f)
 #define FOC_M2_ENC_DIR (-1.0f)
 #define FOC_MAX_MOD 0.045f
-#define FOC_KP_MOD_PER_A 0.06f
-#define FOC_KI_MOD_PER_A_STEP 0.002f
+#define FOC_KP_MOD_PER_A 0.022f
+#define FOC_KI_MOD_PER_A_STEP 0.0006f
 #define FOC_IQ_TARGET_A 0.35f
 #define FOC_IQ_POS_LIMIT_A 0.45f
 #define FOC_POS_KP_A_PER_COUNT 0.0004f
@@ -1229,7 +1229,7 @@ static void dual_live_once(void)
             {
                 float raw_rpm = edir[i] * (((float)(unwrapped[i] - vel_prev[i]) / 16384.0f) / dt_s * 60.0f);
                 vel_prev[i] = unwrapped[i];
-                d_vel_rpm[i] += 0.35f * (raw_rpm - d_vel_rpm[i]);
+                d_vel_rpm[i] += 0.20f * (raw_rpm - d_vel_rpm[i]);
                 if (dual_algo == 0u && dual_submode[i] == 2u)
                 {
                     float trpm = math_limit(dual_target[i], 200.0f, -200.0f);

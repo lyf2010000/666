@@ -155,7 +155,15 @@ DUAL_END RES=4 FLT=0,0 CYC=100078,100078 E=16263,13311
   - 小写 `stop` 返回单次 `DUAL_END RES=4 ERR=0 FLT=0,0 CYC=105078,105078`，随后恢复正常 `E1/E2` 待机心跳（不刷屏）。
   - 无复位二次启动 `DUAL → STOP` 返回单次 `DUAL_END RES=4 ERR=0 FLT=0,0 CYC=10084,10084`。
 
-## 13. 待办与安全提示
+## 13. 6S 啸叫优化（25kHz 超声 PWM + 电流环降增益）
+
+- **改动**：
+  - `Src/tim.c` & `Inc/joint_bringup_config.h`：`TIM1/TIM8` `Period: 4250 → 3400`（`20kHz → 25kHz` 超声载波，超出人耳听觉上限），`CH1~3` 初始 `Pulse: 2125 → 1700`，`CH4` 触发点 `Pulse: 4200 → 3350`（保留 50 tick 采样窗），死区保持 `85`（`500ns`）。
+  - `Src/joint_bringup.c`：按 6S (~25V) 折算电流环 PI 增益（`FOC_KP_MOD_PER_A: 0.06f → 0.022f`、`FOC_KI_MOD_PER_A_STEP: 0.002f → 0.0006f`），并将 `DUAL` 速度滤波系数 `0.35f → 0.20f` 降低阻尼量化噪点。
+- **6S 实板验证（`COM11`, `0 errors, 0 warnings, 54 objects`）**：
+  - `DUAL → SPRING → WAVE → STOP` 返回单次 `DUAL_END RES=4 ERR=0 FLT=0,0 CYC=62548,62548`（约 `2.50s` 运行对应 **`25,000 Hz`** 严格锁相），`WAVE` 摆幅 `-73.8,77.0 → 86.2,-78.7°`，退出后恢复正常 `E1/E2` 待机心跳。
+
+## 14. 待办与安全提示
 
 - `TIM1/TIM8` 硬件 `BKIN` 刹车仍为 `TIM_BREAK_DISABLE`，目前依赖 `EXTI15_10` 与软件电流保护（`124` 计数，名义约 `2.0A` 峰值，未校准）。
 - 提高母线电压（如接 6S 24V 电池）或切入 SguanFOC 闭环前，需完成：电流增益校准、M1 极对数复测、硬件 `BKIN` 启用与急停验证。
